@@ -23,18 +23,41 @@ enum FindingSeverity {
   CRITICAL
 }
 
+enum UserAuthTokenPurpose {
+  EMAIL_VERIFICATION
+  PASSWORD_RESET
+}
+
 model User {
   id        String     @id @default(uuid()) @db.Uuid
   email     String     @unique @db.VarChar(320)
   name      String?    @db.VarChar(200)
+  passwordHash String? @db.VarChar(255)
+  emailVerifiedAt DateTime?
+  sessionVersion Int @default(0)
   accounts  Account[]
   reviews   Review[]
+  authTokens UserAuthToken[]
   createdAt DateTime   @default(now())
   updatedAt DateTime   @updatedAt
 
   // A case-insensitive unique index is maintained by SQL migration because Prisma schema syntax
   // does not model expression indexes.
   @@index([createdAt])
+}
+
+model UserAuthToken {
+  id         String @id @default(uuid()) @db.Uuid
+  userId     String @db.Uuid
+  tokenDigest String @unique @db.Char(64)
+  purpose    UserAuthTokenPurpose
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime @default(now())
+  user       User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, purpose, expiresAt])
+  @@index([purpose, expiresAt])
 }
 
 model Account {

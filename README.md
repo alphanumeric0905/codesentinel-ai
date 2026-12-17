@@ -26,6 +26,10 @@ Never commit `.env`. The repository ignores it; `.env.example` contains placehol
 - PostgreSQL: `localhost:5433`; database and username are configured in `.env`.
 - Redis: `localhost:6379`; provide the `REDIS_PASSWORD` value from `.env` when connecting.
 
+## Authentication email delivery
+
+Registration verification, verification resend, and password recovery return a generic response without waiting for account lookup/creation, token issuance, or SMTP. Registration passwords are hashed before the background task is scheduled; raw passwords are not queued. These tasks run in process with a fixed concurrency limit, and a full task pool returns a generic temporary-unavailable response so the user can retry. If the backend exits while a task is pending, account creation, token issuance, or email delivery may be interrupted. Delivery failures trigger an attempt to invalidate only the associated unconsumed token; if the database is also unavailable, the token may remain usable until normal expiry. This is not a durable job or delivery guarantee.
+
 ## Project status
 
 Milestone 1 establishes repository structure, local PostgreSQL and Redis services, and initial architecture and health-check documentation. No frontend or backend application code is included yet.

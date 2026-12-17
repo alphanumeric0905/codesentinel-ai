@@ -49,6 +49,31 @@ const environmentSchema = z.object({
   DATABASE_URL: databaseUrlSchema,
   REDIS_URL: redisUrlSchema,
   CORS_ORIGIN: z.url().default('http://localhost:3000'),
+  SESSION_SECRET: z.string().min(32).default('development-only-session-secret-change-before-deploy'),
+  TRUST_PROXY: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
+  APP_BASE_URL: z.url().default('http://localhost:3000'),
+  SMTP_HOST: z.string().trim().min(1).default('localhost'),
+  SMTP_PORT: z.coerce.number().int().min(1).max(65_535).default(1025),
+  SMTP_SECURE: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
+  SMTP_USER: z.string().optional().default(''),
+  SMTP_PASSWORD: z.string().optional().default(''),
+  MAIL_FROM: z.string().trim().min(1).default('CodeSentinel <no-reply@example.test>'),
+  AUTH_REGISTER_IP_LIMIT: z.coerce.number().int().min(1).max(1000).default(10),
+  AUTH_REGISTER_ACCOUNT_LIMIT: z.coerce.number().int().min(1).max(1000).default(3),
+  AUTH_LOGIN_IP_LIMIT: z.coerce.number().int().min(1).max(1000).default(30),
+  AUTH_LOGIN_ACCOUNT_LIMIT: z.coerce.number().int().min(1).max(1000).default(10),
+  AUTH_VERIFY_EMAIL_IP_LIMIT: z.coerce.number().int().min(1).max(1000).default(20),
+  AUTH_VERIFY_EMAIL_ACCOUNT_LIMIT: z.coerce.number().int().min(1).max(1000).default(10),
+  AUTH_RESEND_VERIFICATION_IP_LIMIT: z.coerce.number().int().min(1).max(1000).default(10),
+  AUTH_RESEND_VERIFICATION_ACCOUNT_LIMIT: z.coerce.number().int().min(1).max(1000).default(3),
+  AUTH_FORGOT_PASSWORD_IP_LIMIT: z.coerce.number().int().min(1).max(1000).default(10),
+  AUTH_FORGOT_PASSWORD_ACCOUNT_LIMIT: z.coerce.number().int().min(1).max(1000).default(3),
+  AUTH_RESET_PASSWORD_IP_LIMIT: z.coerce.number().int().min(1).max(1000).default(10),
+  AUTH_RESET_PASSWORD_ACCOUNT_LIMIT: z.coerce.number().int().min(1).max(1000).default(5),
+}).superRefine((value, context) => {
+  if (value.NODE_ENV === 'production' && value.SESSION_SECRET === 'development-only-session-secret-change-before-deploy') {
+    context.addIssue({ code: 'custom', path: ['SESSION_SECRET'], message: 'SESSION_SECRET must be configured in production' });
+  }
 });
 
 export type AppEnvironment = z.infer<typeof environmentSchema>;

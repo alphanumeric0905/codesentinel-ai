@@ -9,6 +9,9 @@ import { redis } from './lib/redis';
 import { errorHandler } from './middleware/error-handler';
 import { notFoundHandler } from './middleware/not-found';
 import { createHealthRouter } from './modules/health/health.routes';
+import { createAuthRouter } from './modules/auth/auth.routes';
+import { sessionMiddleware } from './modules/auth/session';
+import { csrfProtection } from './modules/auth/csrf';
 
 const healthRouter = createHealthRouter({
   database: async () => { await prisma.$queryRaw`SELECT 1`; },
@@ -30,8 +33,12 @@ app.use(pinoHttp({
     }),
   },
 }));
+if (env.TRUST_PROXY) app.set('trust proxy', 1);
+app.use(sessionMiddleware);
 app.use(express.json({ limit: '1mb' }));
+app.use(csrfProtection);
 
 app.use('/api/v1', healthRouter);
+app.use('/api/v1/auth', createAuthRouter());
 app.use(notFoundHandler);
 app.use(errorHandler);

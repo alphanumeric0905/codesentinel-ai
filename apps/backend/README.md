@@ -47,8 +47,51 @@ The local `.env` file is ignored by Git. Never commit database URLs or Redis cre
 | `REDIS_COMMAND_TIMEOUT_MS` | No | Redis command response limit; defaults to `10000` milliseconds. |
 | `REDIS_SOCKET_TIMEOUT_MS` | No | Redis idle-socket limit; defaults to `15000` milliseconds, after which ioredis closes and reconnects the socket. |
 | `CORS_ORIGIN` | No | Allowed browser origin; defaults to `http://localhost:3000`. |
+| `SESSION_SECRET` | No in development; required in production | At least 32 characters; signs opaque session cookies. The development fallback is unsafe for production. |
+| `TRUST_PROXY` | No | Set `true` only when deployed behind a trusted reverse proxy that sets forwarded headers. |
+| `APP_BASE_URL` | No | Frontend base URL used to construct verification/reset links. |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE` | No | SMTP server connection settings. Local default is `localhost:1025`, suitable for a local mail catcher. |
+| `SMTP_USER`, `SMTP_PASSWORD` | No | SMTP credentials; keep empty only for a local unauthenticated mail catcher. |
+| `MAIL_FROM` | No | Sender name/address for authentication email. |
+| `AUTH_*_IP_LIMIT`, `AUTH_*_ACCOUNT_LIMIT` | No | Separate per-minute IP and account/token limits for registration, login, email verification/resend, and password recovery. Defaults are listed in `.env.example`. |
 
 `src/config/env.schema.ts` contains pure Zod parsing; `src/config/env.ts` loads the local environment and validates it at application startup. Unit tests can exercise parsing without importing startup configuration or requiring a local `.env`. Configuration errors list variable names and validation messages, not submitted values.
+
+## Authentication API (M3.0)
+
+All endpoints are under `/api/v1/auth`. Browser clients send credentials with `credentials: "include"`, request a CSRF token first, and send it as `X-CSRF-Token` on every unsafe method. The frontend origin must equal `CORS_ORIGIN`.
+
+Example browser flow (use a local test email and keep the CSRF response in memory):
+
+```sh
+curl -i -c cookies.txt http://localhost:3001/api/v1/auth/csrf
+curl -i -b cookies.txt -c cookies.txt -H 'Content-Type: application/json' -H 'X-CSRF-Token: <csrf-token>' -d '{"email":"person@example.com","password":"a-long-example-password"}' http://localhost:3001/api/v1/auth/register
+curl -i -b cookies.txt -c cookies.txt -H 'Content-Type: application/json' -H 'X-CSRF-Token: <csrf-token>' -d '{"email":"person@example.com","password":"a-long-example-password"}' http://localhost:3001/api/v1/auth/login
+curl -i -b cookies.txt http://localhost:3001/api/v1/auth/session
+```
+
+The verification/reset link is delivered to the configured SMTP inbox. The token is then submitted in the corresponding JSON body. Do not paste real tokens into shell history or logs. The new additive schema migration is `prisma/migrations/20261217150000_m3_auth_foundation`; generate/inspect it through the normal review process and apply only to an explicitly selected target. This implementation does not apply it to the normal database.
+
+| Method and path | Request | Success response |
+| --- | --- | --- |
+| `GET /csrf` | No body | `200 { "csrfToken": "..." }`; creates/reuses an anonymous Redis session. |
+| `POST /register` | `{ "email": "person@example.com", "password": "at least 12 chars" }` | `202 { "message": "If the account is eligible, instructions will be sent." }`; always generic for duplicates. |
+| `POST /verify-email` | `{ "token": "..." }` | `200 { "message": "Email verified. You can now sign in." }`; invalid/expired/replayed token returns generic `400`. |
+| `POST /resend-verification` | `{ "email": "person@example.com" }` | Generic `202` whether unknown, verified, or eligible. |
+| `POST /login` | `{ "email": "person@example.com", "password": "..." }` | `200 { "user": { "id", "email", "name" }, "csrfToken": "..." }`, sets rotated HttpOnly session cookie. Invalid and unverified credentials return the same `401`. |
+| `GET /session` | Cookie | `200 { "user": { "id", "email", "name", "emailVerifiedAt" } }`; no session ID. Requires valid verified session. |
+| `GET /me` | Cookie | `200 { "user": { "id", "email", "emailVerifiedAt" } }`; protected by the authenticated-user middleware. |
+| `POST /logout` | CSRF header and cookie | `204`; deletes Redis session and clears cookie. |
+| `POST /forgot-password` | `{ "email": "person@example.com" }` | Generic `202` regardless of account existence. |
+| `POST /reset-password` | `{ "token": "...", "password": "at least 12 chars" }` | `200 { "message": "Password reset. Sign in again." }`; invalid/expired/replayed token returns `400`. |
+
+Passwords are not trimmed; maximum size is 128 UTF-8 bytes. Account tokens are cryptographically random; only SHA-256 digests are stored and consumption is atomic. Verification links expire after 24 hours; reset links after 30 minutes. Rate limits use independent Redis IP and account/token buckets with HMAC-derived identifiers, endpoint-specific namespaces and TTLs. Sessions use Redis, 30-minute idle expiry and 12-hour absolute expiry; production uses a `__Host-` cookie with Secure, HttpOnly, SameSite=Lax and Path=/.
+
+SMTP local setup: configure a local mail catcher on the example host/port, then open its inbox to retrieve links. Production requires an authenticated TLS SMTP relay or equivalent trusted SMTP endpoint; set SMTP credentials through deployment secret storage. The service never writes email tokens or complete links to application logs. Email delivery is injectable and tests use a mock.
+
+Registration, resend-verification, and forgot-password return the generic response before account-dependent database work or SMTP. Registration hashes the password first and schedules only the hash with the normalized email. Work uses a bounded in-process scheduler (16 concurrent tasks); when full, these endpoints return a generic `503` that callers can retry. Background database or delivery work may be interrupted by process exit or shutdown; this implementation has no durable queue and makes no durable-processing or delivery guarantee. SMTP failure attempts to invalidate the exact unconsumed token; if PostgreSQL is unavailable, the token can remain valid until its expiry.
+
+The `AuthenticatedPrincipal` is attached by `requireAuthenticatedUser` middleware after checking the user is still verified and the session version is current. GitHub identity linking is not part of M3.0.
 
 ## Architecture
 

@@ -68,6 +68,7 @@ describe('PostgreSQL integrity constraints', () => {
     await client.query(await migrationSql('prisma/migrations/20261217110000_email_whitespace_policy/migration.sql'));
     await client.query(await migrationSql('prisma/migrations/20261217120000_email_ascii_syntax/migration.sql'));
     await client.query(await migrationSql('prisma/migrations/20261217130000_deterministic_ascii_email_unique_index/migration.sql'));
+    await client.query(await migrationSql('prisma/migrations/20261217150000_m3_auth_foundation/migration.sql'));
   }, 30_000);
 
   afterAll(async () => {
@@ -242,6 +243,29 @@ describe('PostgreSQL integrity constraints', () => {
     const { userId, repositoryId } = await createReviewContext();
     const reviewId = await insertReview(userId, repositoryId, 1);
     await expect(insertFinding(reviewId, 9, 8)).rejects.toMatchObject({ code: '23514' });
+  });
+
+  it('adds nullable password and verification fields without changing existing users', async () => {
+    const userId = await createUser(`${randomUUID()}@example.test`);
+    const result = await client!.query('SELECT "passwordHash", "emailVerifiedAt", "sessionVersion" FROM "User" WHERE "id" = $1', [userId]);
+    expect(result.rows[0]).toEqual({ passwordHash: null, emailVerifiedAt: null, sessionVersion: 0 });
+  });
+
+  it('stores only unique token digests and cascades token rows with their user', async () => {
+    const userId = await createUser(`${randomUUID()}@example.test`);
+    const tokenId = randomUUID();
+    const digest = 'a'.repeat(64);
+    await client!.query(
+      'INSERT INTO "UserAuthToken" ("id", "userId", "tokenDigest", "purpose", "expiresAt") VALUES ($1, $2, $3, $4, now() + interval \'1 hour\')',
+      [tokenId, userId, digest, 'EMAIL_VERIFICATION'],
+    );
+    await expect(client!.query(
+      'INSERT INTO "UserAuthToken" ("id", "userId", "tokenDigest", "purpose", "expiresAt") VALUES ($1, $2, $3, $4, now() + interval \'1 hour\')',
+      [randomUUID(), userId, digest, 'PASSWORD_RESET'],
+    )).rejects.toMatchObject({ code: '23505' });
+    await client!.query('DELETE FROM "User" WHERE "id" = $1', [userId]);
+    const remaining = await client!.query('SELECT count(*)::int AS count FROM "UserAuthToken" WHERE "id" = $1', [tokenId]);
+    expect(remaining.rows[0]?.count).toBe(0);
   });
 
   it('fails the new syntax migration before changing an existing invalid email', async () => {
