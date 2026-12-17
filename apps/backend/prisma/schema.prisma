@@ -1,0 +1,105 @@
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum ReviewStatus {
+  PENDING
+  IN_PROGRESS
+  COMPLETED
+  FAILED
+}
+
+enum FindingSeverity {
+  INFO
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+model User {
+  id        String     @id @default(uuid()) @db.Uuid
+  email     String     @unique @db.VarChar(320)
+  name      String?    @db.VarChar(200)
+  accounts  Account[]
+  reviews   Review[]
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+
+  // A case-insensitive unique index is maintained by SQL migration because Prisma schema syntax
+  // does not model expression indexes.
+  @@index([createdAt])
+}
+
+model Account {
+  id                String   @id @default(uuid()) @db.Uuid
+  userId            String   @db.Uuid
+  provider          String   @db.VarChar(50)
+  providerAccountId String   @db.VarChar(255)
+  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+}
+
+model Repository {
+  id            String   @id @default(uuid()) @db.Uuid
+  githubId      BigInt   @unique
+  owner         String   @db.VarChar(255)
+  name          String   @db.VarChar(255)
+  fullName      String   @unique @db.VarChar(511)
+  defaultBranch String   @default("main") @db.VarChar(255)
+  reviews       Review[]
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([owner, name])
+  @@index([createdAt])
+}
+
+model Review {
+  id                String        @id @default(uuid()) @db.Uuid
+  repositoryId      String        @db.Uuid
+  requestedByUserId String        @db.Uuid
+  pullRequestNumber Int
+  headSha           String        @db.VarChar(64)
+  baseSha           String        @db.VarChar(64)
+  status            ReviewStatus  @default(PENDING)
+  summary           String?       @db.Text
+  repository        Repository    @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  requestedBy       User          @relation(fields: [requestedByUserId], references: [id], onDelete: Restrict)
+  findings          ReviewFinding[]
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  @@unique([repositoryId, pullRequestNumber, headSha])
+  @@index([repositoryId, createdAt])
+  @@index([requestedByUserId, createdAt])
+  @@index([status, createdAt])
+}
+
+model ReviewFinding {
+  id              String          @id @default(uuid()) @db.Uuid
+  reviewId        String          @db.Uuid
+  severity        FindingSeverity
+  category        String          @db.VarChar(100)
+  title           String          @db.VarChar(255)
+  description     String          @db.Text
+  filePath        String          @db.VarChar(1024)
+  startLine       Int
+  endLine         Int?
+  suggestedChange String?         @db.Text
+  review          Review          @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  createdAt       DateTime        @default(now())
+
+  @@index([reviewId, severity])
+  @@index([filePath])
+}
