@@ -71,6 +71,7 @@ model Account {
 
   @@unique([provider, providerAccountId])
   @@index([userId])
+  // A SQL-only partial unique index limits each user to one GitHub account.
 }
 
 model Repository {

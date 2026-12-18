@@ -39,4 +39,24 @@ describe('environment validation', () => {
     expect(() => parseEnvironment({ ...validEnvironment, READINESS_TIMEOUT_MS: '10' })).toThrow(/READINESS_TIMEOUT_MS/);
   });
 
+  it('allows GitHub authorization configuration to be wholly absent', () => {
+    const parsed = parseEnvironment(validEnvironment);
+    expect(parsed.GITHUB_APP_CLIENT_ID).toBeUndefined();
+    expect(parsed.GITHUB_APP_CLIENT_SECRET).toBeUndefined();
+    expect(parsed.GITHUB_APP_CALLBACK_URL).toBeUndefined();
+  });
+
+  it('requires all GitHub App OAuth settings together and validates the callback route', () => {
+    const configured = {
+      ...validEnvironment,
+      GITHUB_APP_CLIENT_ID: 'Iv1.test-client-id',
+      GITHUB_APP_CLIENT_SECRET: 'test-client-secret',
+      GITHUB_APP_CALLBACK_URL: 'http://localhost:3001/api/v1/github/callback',
+    };
+    expect(parseEnvironment(configured).GITHUB_APP_CALLBACK_URL).toBe(configured.GITHUB_APP_CALLBACK_URL);
+    expect(() => parseEnvironment({ ...validEnvironment, GITHUB_APP_CLIENT_ID: 'Iv1.test-client-id' })).toThrow(/must set GITHUB_APP_CLIENT_ID/);
+    expect(() => parseEnvironment({ ...configured, GITHUB_APP_CALLBACK_URL: 'http://example.com/api/v1/github/callback' })).toThrow(/GITHUB_APP_CALLBACK_URL/);
+    expect(() => parseEnvironment({ ...configured, GITHUB_APP_CALLBACK_URL: 'https://example.com/elsewhere' })).toThrow(/GITHUB_APP_CALLBACK_URL/);
+  });
+
 });

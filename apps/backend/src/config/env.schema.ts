@@ -32,6 +32,28 @@ const redisUrlSchema = z.string().trim().url().refine((value) => {
   }
 }, 'REDIS_URL must include a Redis hostname and optional numeric database index');
 
+const optionalGithubSetting = z.preprocess(
+  (value) => typeof value === 'string' && value.trim() === '' ? undefined : value,
+  z.string().trim().min(1).optional(),
+);
+const githubCallbackUrlSchema = z.preprocess(
+  (value) => typeof value === 'string' && value.trim() === '' ? undefined : value,
+  z.string().trim().url().refine((value) => {
+    try {
+      const url = new URL(value);
+      const localHttp = url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+      return (url.protocol === 'https:' || localHttp)
+        && url.pathname === '/api/v1/github/callback'
+        && !url.search
+        && !url.hash
+        && !url.username
+        && !url.password;
+    } catch {
+      return false;
+    }
+  }, 'GITHUB_APP_CALLBACK_URL must be HTTPS (or localhost HTTP) and use /api/v1/github/callback').optional(),
+);
+
 const environmentSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   HOST: hostSchema.default('127.0.0.1'),
@@ -58,6 +80,9 @@ const environmentSchema = z.object({
   SMTP_USER: z.string().optional().default(''),
   SMTP_PASSWORD: z.string().optional().default(''),
   MAIL_FROM: z.string().trim().min(1).default('CodeSentinel <no-reply@example.test>'),
+  GITHUB_APP_CLIENT_ID: optionalGithubSetting,
+  GITHUB_APP_CLIENT_SECRET: optionalGithubSetting,
+  GITHUB_APP_CALLBACK_URL: githubCallbackUrlSchema,
   AUTH_REGISTER_IP_LIMIT: z.coerce.number().int().min(1).max(1000).default(10),
   AUTH_REGISTER_ACCOUNT_LIMIT: z.coerce.number().int().min(1).max(1000).default(3),
   AUTH_LOGIN_IP_LIMIT: z.coerce.number().int().min(1).max(1000).default(30),
@@ -73,6 +98,11 @@ const environmentSchema = z.object({
 }).superRefine((value, context) => {
   if (value.NODE_ENV === 'production' && value.SESSION_SECRET === 'development-only-session-secret-change-before-deploy') {
     context.addIssue({ code: 'custom', path: ['SESSION_SECRET'], message: 'SESSION_SECRET must be configured in production' });
+  }
+  const githubSettingCount = [value.GITHUB_APP_CLIENT_ID, value.GITHUB_APP_CLIENT_SECRET, value.GITHUB_APP_CALLBACK_URL]
+    .filter((setting) => setting !== undefined).length;
+  if (githubSettingCount !== 0 && githubSettingCount !== 3) {
+    context.addIssue({ code: 'custom', path: ['GITHUB_APP_CLIENT_ID'], message: 'GitHub App configuration must set GITHUB_APP_CLIENT_ID, GITHUB_APP_CLIENT_SECRET, and GITHUB_APP_CALLBACK_URL together' });
   }
 });
 

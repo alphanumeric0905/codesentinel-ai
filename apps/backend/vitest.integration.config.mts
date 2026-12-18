@@ -37,6 +37,10 @@ if (process.env.DATABASE_URL) {
   }
 }
 
+// Prisma-backed integration code must use the same dedicated target as raw SQL tests.
+// Preserve TEST_DATABASE_URL as the required explicit setting, not a fallback.
+process.env.DATABASE_URL = testDatabaseUrl;
+
 export default defineConfig({
   test: {
     environment: 'node',

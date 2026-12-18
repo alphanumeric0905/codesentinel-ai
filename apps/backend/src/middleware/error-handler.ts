@@ -11,11 +11,24 @@ export class HttpError extends Error {
   }
 }
 
+export class ServiceUnavailableError extends Error {
+  readonly statusCode = 503;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'ServiceUnavailableError';
+  }
+}
+
 function isClientHttpError(error: unknown): error is HttpError {
   return error instanceof HttpError
     && Number.isInteger(error.statusCode)
     && error.statusCode >= 400
     && error.statusCode <= 499;
+}
+
+function isServiceUnavailableError(error: unknown): error is ServiceUnavailableError {
+  return error instanceof ServiceUnavailableError && error.statusCode === 503;
 }
 
 function isMalformedJson(error: unknown): boolean {
@@ -35,10 +48,13 @@ export const errorHandler: ErrorRequestHandler = (error: unknown, _request, resp
   const malformedJson = isMalformedJson(error);
   const payloadTooLarge = isPayloadTooLarge(error);
   const clientHttpError = isClientHttpError(error);
-  const statusCode = clientHttpError ? error.statusCode : malformedJson ? 400 : payloadTooLarge ? 413 : 500;
+  const serviceUnavailableError = isServiceUnavailableError(error);
+  const statusCode = clientHttpError ? error.statusCode : serviceUnavailableError ? 503 : malformedJson ? 400 : payloadTooLarge ? 413 : 500;
   const message = clientHttpError
     ? error.message
-    : malformedJson
+    : serviceUnavailableError
+      ? error.message
+      : malformedJson
       ? 'Malformed JSON request body'
       : payloadTooLarge
         ? 'Request body too large'

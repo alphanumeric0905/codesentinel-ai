@@ -1,6 +1,6 @@
 # CodeSentinel AI Backend
 
-The backend is a single TypeScript and Express API. This foundation provides validated configuration, structured request logging, security middleware, PostgreSQL access through Prisma's PostgreSQL driver adapter, authenticated Redis connectivity, and dependency health endpoints. Authentication, GitHub integration, and AI review workflows are out of scope for this milestone.
+The backend is a single TypeScript and Express API. It provides email/password authentication, email verification and recovery, Redis-backed sessions, GitHub account linking, validated configuration, structured request logging, security middleware, PostgreSQL access through Prisma's PostgreSQL driver adapter, authenticated Redis connectivity, and dependency health endpoints. AI review workflows remain out of scope.
 
 ## Setup
 
@@ -53,6 +53,7 @@ The local `.env` file is ignored by Git. Never commit database URLs or Redis cre
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE` | No | SMTP server connection settings. Local default is `localhost:1025`, suitable for a local mail catcher. |
 | `SMTP_USER`, `SMTP_PASSWORD` | No | SMTP credentials; keep empty only for a local unauthenticated mail catcher. |
 | `MAIL_FROM` | No | Sender name/address for authentication email. |
+| `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_CALLBACK_URL` | No | Configure all three together to enable GitHub App account linking. The callback must use `/api/v1/github/callback`; localhost HTTP or HTTPS is accepted. |
 | `AUTH_*_IP_LIMIT`, `AUTH_*_ACCOUNT_LIMIT` | No | Separate per-minute IP and account/token limits for registration, login, email verification/resend, and password recovery. Defaults are listed in `.env.example`. |
 
 `src/config/env.schema.ts` contains pure Zod parsing; `src/config/env.ts` loads the local environment and validates it at application startup. Unit tests can exercise parsing without importing startup configuration or requiring a local `.env`. Configuration errors list variable names and validation messages, not submitted values.
@@ -92,6 +93,43 @@ SMTP local setup: configure a local mail catcher on the example host/port, then 
 Registration, resend-verification, and forgot-password return the generic response before account-dependent database work or SMTP. Registration hashes the password first and schedules only the hash with the normalized email. Work uses a bounded in-process scheduler (16 concurrent tasks); when full, these endpoints return a generic `503` that callers can retry. Background database or delivery work may be interrupted by process exit or shutdown; this implementation has no durable queue and makes no durable-processing or delivery guarantee. SMTP failure attempts to invalidate the exact unconsumed token; if PostgreSQL is unavailable, the token can remain valid until its expiry.
 
 The `AuthenticatedPrincipal` is attached by `requireAuthenticatedUser` middleware after checking the user is still verified and the session version is current. GitHub identity linking is not part of M3.0.
+
+## GitHub App account linking (M3.1)
+
+M3.1 links one GitHub identity to the currently authenticated CodeSentinel user. It uses GitHub.com only and reuses the existing `Account` table. It does not install the App, list repositories, or access pull requests.
+
+Set all three variables together to enable the flow:
+
+```dotenv
+GITHUB_APP_CLIENT_ID=Iv1-your-client-id
+GITHUB_APP_CLIENT_SECRET=your-client-secret
+GITHUB_APP_CALLBACK_URL=http://localhost:3001/api/v1/github/callback
+```
+
+The backend listens on port `3001` by default (`PORT` in `.env`). The callback value must exactly match the Callback URL registered on the GitHub App. For local development use `http://localhost:3001/api/v1/github/callback`; for deployment use the exact HTTPS callback URL. Leaving all three variables blank keeps the application startable, while a connect attempt returns `503`. Partial configuration fails startup validation.
+
+### Manual GitHub App registration
+
+1. In GitHub, open **Settings → Developer settings → GitHub Apps → New GitHub App**.
+2. Give the App a name and set its homepage URL to the CodeSentinel frontend. Set **Callback URL** to the exact value in `GITHUB_APP_CALLBACK_URL`.
+3. Do not enable **Request user authorization (OAuth) during installation**. Account linking uses the separate callback flow; installation completion belongs to M3.2.
+4. Create the App, copy its Client ID, and generate a Client Secret. Put both in the backend's local `.env` or deployment secret store; never commit or log them. Do not configure App ID/private key for M3.1.
+5. Restart the backend after configuring all three GitHub variables.
+
+### API and local flow
+
+| Method and path | Behavior |
+| --- | --- |
+| `POST /api/v1/github/connect` | Requires a verified CodeSentinel session and CSRF token; returns a `302` to GitHub with one-time state and PKCE S256 parameters. |
+| `GET /api/v1/github/callback` | Requires the same CodeSentinel session; validates state, exchanges the code, verifies `/user`, and links the numeric GitHub ID. Returns only a safe connection result. |
+| `GET /api/v1/github/connection` | Returns `{ "connected": false, "githubAccountId": null }` or the connected numeric ID. |
+| `DELETE /api/v1/github/connection` | Requires session and CSRF; deletes only the current user's GitHub Account link and returns `204`. |
+
+Sign in to CodeSentinel, obtain a CSRF token from `/api/v1/auth/csrf`, and POST `/api/v1/github/connect` with the session cookie and `X-CSRF-Token` header. Follow the GitHub redirect and return to the configured callback. The flow requests no traditional OAuth scopes. State and the PKCE verifier are held in Redis for 10 minutes; the verifier is sent only to GitHub's token endpoint. The temporary GitHub user access token is used only to verify the authenticated GitHub identity and is discarded. Tokens, authorization codes, and callback query values are not logged or returned.
+
+Account links use GitHub's stable numeric user ID. Reconnection to the same CodeSentinel user is idempotent; a GitHub account linked elsewhere or a second GitHub identity for the same CodeSentinel user returns a safe conflict. A SQL-only partial unique index enforces one GitHub account per user; its additive migration is `prisma/migrations/20261218100000_m31_github_account_per_user` and is not applied automatically.
+
+M3.1 is limited to account linking and disconnect. It has no frontend, installation management, repository access, webhooks, or durable GitHub token storage. In M3.2, installation completion must independently verify the installing GitHub user before associating an installation; an installation ID or App JWT alone is not proof of which GitHub user initiated the install. Any user token used for that verification must be discarded.
 
 ## Architecture
 
