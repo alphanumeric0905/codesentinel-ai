@@ -4,8 +4,8 @@ CodeSentinel AI is an AI-powered GitHub code review platform. The backend provid
 
 ## Repository layout
 
-- `apps/frontend/` — frontend application workspace (planned).
-- `apps/backend/` — backend application workspace (planned).
+- `apps/frontend/` — React dashboard and browser client.
+- `apps/backend/` — Node.js API and background email tasks.
 - `docs/` — architecture and operational notes.
 - `infrastructure/` — local service definitions and infrastructure configuration.
 
@@ -30,6 +30,10 @@ Never commit `.env`. The repository ignores it; `.env.example` contains placehol
 
 Registration verification, verification resend, and password recovery return a generic response without waiting for account lookup/creation, token issuance, or SMTP. Registration passwords are hashed before the background task is scheduled; raw passwords are not queued. These tasks run in process with a fixed concurrency limit, and a full task pool returns a generic temporary-unavailable response so the user can retry. If the backend exits while a task is pending, account creation, token issuance, or email delivery may be interrupted. Delivery failures trigger an attempt to invalidate only the associated unconsumed token; if the database is also unavailable, the token may remain usable until normal expiry. This is not a durable job or delivery guarantee.
 
-## Project status
+## Run the applications locally
 
-The backend baseline is Node.js 26 LTS. Manual reviews use the official Gemini SDK and require an optional server-side API key; M4 does not add a frontend or automatic review triggers.
+Use Node.js 26.15.1. The backend reads its own `apps/backend/.env`; copy `apps/backend/.env.example` there and configure local service credentials before starting it. Start PostgreSQL and Redis using the explicit Compose command above, then run the backend from `apps/backend` with `npm install` and `npm run dev`.
+
+The frontend has a separate package and lockfile. Copy `apps/frontend/.env.example` to `apps/frontend/.env` if you need a non-default API base, then run `npm install` and `npm run dev` from `apps/frontend`. Open `http://localhost:3000`; Vite proxies `/api` to the backend at `http://127.0.0.1:3001`. The backend defaults for `CORS_ORIGIN` and `APP_BASE_URL` already match the frontend. GitHub callback and Setup URL configuration is documented in the backend README.
+
+Manual Gemini reviews use the official SDK and require an optional server-side API key. Reviews are started explicitly from a pull request; loading pages does not trigger a review. Findings are AI-generated analysis and require developer verification.

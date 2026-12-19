@@ -72,6 +72,19 @@ function serializeReview<T extends { githubRepositoryId: bigint | null }>(review
   return { ...review, githubRepositoryId: review.githubRepositoryId?.toString() ?? null };
 }
 
+export function repositoryFullNameFromPullRequestUrl(value: string | null | undefined): string | null {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.hostname !== 'github.com' || url.port || url.username || url.password || url.search || url.hash) return null;
+    const match = /^\/([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9_.-]{1,100})\/pull\/([1-9]\d*)$/.exec(url.pathname);
+    if (!match || match[2] === '.' || match[2] === '..' || !Number.isSafeInteger(Number(match[3]))) return null;
+    return `${match[1]}/${match[2]}`;
+  } catch {
+    return null;
+  }
+}
+
 export function validateReviewFindings(generated: ReviewOutput['findings'], files: ReturnType<typeof prepareDiff>['files']) {
   const byModelPath = new Map<string, (typeof files)[number]>();
   const ambiguousModelPaths = new Set<string>();
@@ -113,6 +126,18 @@ export function createGitHubReviewRouter(overrides: Partial<ReviewRouteDependenc
     ...overrides,
   };
   const router = Router();
+
+  router.get('/', dependencies.requireUser, asyncHandler(async (request, response) => {
+    const query = historyQuerySchema.safeParse(request.query);
+    if (!query.success) throw new HttpError(400, 'Review history query is invalid');
+    const where = { requestedByUserId: request.principal!.userId };
+    const [reviews, total] = await Promise.all([
+      dependencies.database.review.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (query.data.page - 1) * query.data.perPage, take: query.data.perPage, include: { findings: true, installationRepository: { select: { fullName: true } } } }),
+      dependencies.database.review.count({ where }),
+    ]);
+    response.json({ reviews: reviews.map((review) => ({ ...serializeReview(review), repositoryFullName: review.installationRepository?.fullName ?? repositoryFullNameFromPullRequestUrl(review.pullRequestUrl) })), total, page: query.data.page, perPage: query.data.perPage,
+      analysisDisclaimer: 'AI-generated analysis; findings are not independently verified facts.' });
+  }));
 
   async function selectedAndToken(userId: string, repositoryId: string) {
     if (!dependencies.githubConfigured) throw new ServiceUnavailableError('GitHub App installation is not configured');
@@ -313,9 +338,9 @@ export function createGitHubReviewRouter(overrides: Partial<ReviewRouteDependenc
     const now = new Date();
     await dependencies.database.review.updateMany({ where: { id: reviewId.data, requestedByUserId: request.principal!.userId,
       status: 'IN_PROGRESS', leaseExpiresAt: { lte: now } }, data: { status: 'FAILED', failureCode: 'PROCESS_INTERRUPTED', completedAt: now, leaseExpiresAt: null } });
-    const review = await dependencies.database.review.findFirst({ where: { id: reviewId.data, requestedByUserId: request.principal!.userId }, include: { findings: true } });
+    const review = await dependencies.database.review.findFirst({ where: { id: reviewId.data, requestedByUserId: request.principal!.userId }, include: { findings: true, installationRepository: { select: { fullName: true } } } });
     if (!review) throw new HttpError(404, 'Review not found');
-    response.json({ review: serializeReview(review), analysisDisclaimer: 'AI-generated analysis; findings are not independently verified facts.' });
+    response.json({ review: { ...serializeReview(review), repositoryFullName: review.installationRepository?.fullName ?? repositoryFullNameFromPullRequestUrl(review.pullRequestUrl) }, analysisDisclaimer: 'AI-generated analysis; findings are not independently verified facts.' });
   }));
 
   return router;

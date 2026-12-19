@@ -171,6 +171,14 @@ describe('GitHub account linking routes', () => {
     expect(states.create).toHaveBeenCalledWith(principal.userId, principal.sessionId);
   });
 
+  it('returns the same safe authorization URL as JSON for the browser app client', async () => {
+    const response = await request(testApp(dependencies)).post('/api/v1/github/connect').set('Accept', 'application/json').expect(200);
+    const location = new URL(response.body.authorizationUrl as string);
+    expect(location.origin + location.pathname).toBe('https://github.com/login/oauth/authorize');
+    expect(location.searchParams.get('code_challenge_method')).toBe('S256');
+    expect(location.searchParams.has('redirect_to')).toBe(false);
+  });
+
   it('consumes callback state, verifies the GitHub identity and never returns the temporary token', async () => {
     const response = await request(testApp(dependencies)).get('/api/v1/github/callback').query({ state: 's'.repeat(43), code: 'oauth-code' }).expect(200);
     expect(states.consume).toHaveBeenCalledWith('s'.repeat(43), principal.userId, principal.sessionId);
@@ -179,6 +187,16 @@ describe('GitHub account linking routes', () => {
     expect(accounts.link).toHaveBeenCalledWith(principal.userId, '123456');
     expect(response.body).toEqual({ connected: true, githubAccountId: '123456' });
     expect(JSON.stringify(response.body)).not.toContain('temporary-token');
+  });
+
+  it('returns browser callback navigation to the fixed integrations page without forwarding OAuth data', async () => {
+    const response = await request(testApp(dependencies)).get('/api/v1/github/callback').set('Accept', 'text/html')
+      .query({ state: 's'.repeat(43), code: 'oauth-code' }).expect(303);
+    const location = new URL(response.headers.location as string);
+    expect(location.pathname).toBe('/app/integrations');
+    expect(location.searchParams.get('github')).toBe('connected');
+    expect(location.searchParams.has('code')).toBe(false);
+    expect(location.searchParams.has('state')).toBe(false);
   });
 
   it('rejects denied or invalid state callbacks without calling GitHub', async () => {

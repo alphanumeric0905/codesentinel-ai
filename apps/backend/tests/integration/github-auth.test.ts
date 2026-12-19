@@ -463,9 +463,30 @@ describe('M3.1 GitHub account-linking integration', () => {
     const historical = await database!.review.findUnique({ where: { id: reviewId }, include: { findings: true } });
     expect(historical).toMatchObject({ requestedByUserId: user.id, installationId: null, githubRepositoryId: 900000001n, status: 'COMPLETED' });
     expect(historical!.findings).toHaveLength(1);
-    expect((await agent.get(`/api/v1/reviews/${reviewId}`).expect(200)).body.review.id).toBe(reviewId);
+    const detail = await agent.get(`/api/v1/reviews/${reviewId}`).expect(200);
+    expect(detail.body.review).toMatchObject({ id: reviewId, repositoryFullName: 'acme/engine' });
+    expect(detail.body.review.findings).toHaveLength(1);
+    const globalHistory = await agent.get('/api/v1/reviews?page=1&perPage=30').expect(200);
+    expect(globalHistory.body.total).toBe(1);
+    expect(globalHistory.body.reviews[0]).toMatchObject({ id: reviewId, repositoryFullName: 'acme/engine' });
     const otherAgent = await authenticatedAgent(otherUser.id);
     await otherAgent.agent.get(`/api/v1/reviews/${reviewId}`).expect(404);
+    await otherAgent.agent.get('/api/v1/reviews?page=1&perPage=30').expect(200).expect((response) => {
+      expect(response.body).toMatchObject({ total: 0, reviews: [] });
+    });
+    for (const pullRequestUrl of [
+      'https://github.com.evil/acme/engine/pull/17',
+      'http://github.com/acme/engine/pull/17',
+      'https://github.com/acme/%2e%2e/pull/17',
+      'https://github.com/acme/engine/pull/0',
+      'https://user@github.com/acme/engine/pull/17',
+    ]) {
+      await database!.review.update({ where: { id: reviewId }, data: { pullRequestUrl } });
+      const unsafeList = await agent.get('/api/v1/reviews?page=1&perPage=30').expect(200);
+      expect(unsafeList.body.reviews[0]?.repositoryFullName).toBeNull();
+      const unsafeDetail = await agent.get(`/api/v1/reviews/${reviewId}`).expect(200);
+      expect(unsafeDetail.body.review.repositoryFullName).toBeNull();
+    }
     expect(await database!.userGitHubInstallation.findUnique({ where: { userId_installationId: { userId: otherUser.id, installationId: (await database!.gitHubInstallation.findUnique({ where: { githubInstallationId: 700000002n } }))!.id } } })).not.toBeNull();
     expect(await database!.gitHubInstallationRepository.findUnique({ where: { installationId_githubRepositoryId: { installationId: (await database!.gitHubInstallation.findUnique({ where: { githubInstallationId: 700000002n } }))!.id, githubRepositoryId: 900000002n } } })).not.toBeNull();
   });

@@ -37,6 +37,19 @@ const optionalGithubSetting = z.preprocess(
   (value) => typeof value === 'string' && value.trim() === '' ? undefined : value,
   z.string().trim().min(1).optional(),
 );
+const appBaseUrlSchema = z.url().refine((value) => {
+  try {
+    const url = new URL(value);
+    return ['http:', 'https:'].includes(url.protocol)
+      && url.hostname.length > 0
+      && !url.username
+      && !url.password
+      && !url.search
+      && !url.hash;
+  } catch {
+    return false;
+  }
+}, 'APP_BASE_URL must be an HTTP(S) frontend base URL without credentials, query, or fragment');
 const githubCallbackUrlSchema = z.preprocess(
   (value) => typeof value === 'string' && value.trim() === '' ? undefined : value,
   z.string().trim().url().refine((value) => {
@@ -107,7 +120,7 @@ const environmentSchema = z.object({
   CORS_ORIGIN: z.url().default('http://localhost:3000'),
   SESSION_SECRET: z.string().min(32).default('development-only-session-secret-change-before-deploy'),
   TRUST_PROXY: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
-  APP_BASE_URL: z.url().default('http://localhost:3000'),
+  APP_BASE_URL: appBaseUrlSchema.default('http://localhost:3000'),
   SMTP_HOST: z.string().trim().min(1).default('localhost'),
   SMTP_PORT: z.coerce.number().int().min(1).max(65_535).default(1025),
   SMTP_SECURE: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),

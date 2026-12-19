@@ -9,6 +9,7 @@ import { githubAuthorizationClient, GitHubOAuthClientError, type GitHubAuthoriza
 import { githubOAuthStateStore, OAuthStateError, type GitHubOAuthStateStore } from './oauth-state';
 import { createGitHubInstallationRouter, createSelectedRepositoriesHandler } from './github-installation.routes';
 import type { GitHubInstallationRouterDependencies } from './github-installation.routes';
+import { redirectToGitHubIntegration, wantsBrowserNavigation, wantsJsonResponse } from './frontend-redirect';
 
 interface GitHubOAuthConfiguration {
   clientId?: string | undefined;
@@ -98,7 +99,8 @@ export function createGitHubRouter(overrides: Partial<GitHubRouterDependencies> 
     authorizationUrl.searchParams.set('code_challenge', authorizationState.codeChallenge);
     authorizationUrl.searchParams.set('code_challenge_method', 'S256');
     authorizationUrl.searchParams.set('allow_signup', 'false');
-    response.redirect(302, authorizationUrl.toString());
+    if (wantsJsonResponse(request.get('accept'))) response.json({ authorizationUrl: authorizationUrl.toString() });
+    else response.redirect(302, authorizationUrl.toString());
   }));
 
   router.get('/callback', requireUser, asyncHandler(async (request, response) => {
@@ -123,8 +125,13 @@ export function createGitHubRouter(overrides: Partial<GitHubRouterDependencies> 
       });
       const identity = await github.getAuthenticatedUser(accessToken);
       await accounts.link(principal.userId, identity.id);
+      if (wantsBrowserNavigation(request.get('accept'))) return redirectToGitHubIntegration(response, 'connected');
       response.json({ connected: true, githubAccountId: identity.id });
     } catch (error: unknown) {
+      if (wantsBrowserNavigation(request.get('accept'))) {
+        redirectToGitHubIntegration(response, parsed.data.error === 'access_denied' ? 'denied' : error instanceof OAuthStateError ? 'expired' : 'error');
+        return;
+      }
       mapCallbackError(error);
     }
   }));

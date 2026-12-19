@@ -1,5 +1,6 @@
 import type { ErrorRequestHandler } from 'express';
 import { logger } from '../config/logger';
+import { redirectToGitHubIntegration, wantsBrowserNavigation } from '../modules/github-auth/frontend-redirect';
 
 export class HttpError extends Error {
   constructor(public readonly statusCode: number, message: string) {
@@ -44,7 +45,7 @@ function isPayloadTooLarge(error: unknown): boolean {
     && error.type === 'entity.too.large';
 }
 
-export const errorHandler: ErrorRequestHandler = (error: unknown, _request, response, _next) => {
+export const errorHandler: ErrorRequestHandler = (error: unknown, request, response, _next) => {
   const malformedJson = isMalformedJson(error);
   const payloadTooLarge = isPayloadTooLarge(error);
   const clientHttpError = isClientHttpError(error);
@@ -59,6 +60,14 @@ export const errorHandler: ErrorRequestHandler = (error: unknown, _request, resp
       : payloadTooLarge
         ? 'Request body too large'
         : 'Internal server error';
+  const callbackPath = new URL(request.originalUrl, 'http://localhost').pathname;
+  const isGitHubCallback = callbackPath === '/api/v1/github/callback'
+    || callbackPath === '/api/v1/github/installations/setup'
+    || callbackPath === '/api/v1/github/installations/authorization/callback';
+  if (isGitHubCallback && wantsBrowserNavigation(request.get('accept'))) {
+    redirectToGitHubIntegration(response, statusCode === 401 ? 'expired' : statusCode === 403 ? 'denied' : 'error');
+    return;
+  }
   if (statusCode >= 500) {
     logger.error({ errorName: error instanceof Error ? error.name : 'UnknownError' }, 'Request failed');
   }

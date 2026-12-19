@@ -17,6 +17,7 @@ import {
 import { githubAccountService, type GitHubAccountService } from './github-account.service';
 import { githubOAuthStateStore, OAuthStateError, type GitHubOAuthStateStore } from './oauth-state';
 import { githubIdBigInt, parseGitHubId } from './github-id';
+import { redirectToGitHubIntegration, wantsBrowserNavigation, wantsJsonResponse } from './frontend-redirect';
 
 interface InstallationConfiguration {
   slug?: string | undefined;
@@ -202,7 +203,8 @@ export function createGitHubInstallationRouter(overrides: Partial<GitHubInstalla
     } catch (error: unknown) { installationCallbackError(error); }
     const url = new URL(`https://github.com/apps/${encodeURIComponent(configuration.slug)}/installations/new`);
     url.searchParams.set('state', state.state);
-    response.redirect(302, url.toString());
+    if (wantsJsonResponse(request.get('accept'))) response.json({ authorizationUrl: url.toString() });
+    else response.redirect(302, url.toString());
   }));
 
   router.get('/setup', requireUser, asyncHandler(async (request, response) => {
@@ -213,13 +215,20 @@ export function createGitHubInstallationRouter(overrides: Partial<GitHubInstalla
     let stateRecord;
     try {
       stateRecord = await states.consumeInstallationSetup(parsed.data.state, principal.userId, principal.sessionId);
-    } catch (error: unknown) { installationCallbackError(error); }
+    } catch (error: unknown) {
+      if (wantsBrowserNavigation(request.get('accept'))) {
+        redirectToGitHubIntegration(response, error instanceof OAuthStateError ? 'expired' : 'error');
+        return;
+      }
+      installationCallbackError(error);
+    }
 
     const requestedInstallationId = parsed.data.installation_id;
     if (requestedInstallationId !== undefined && !parseGitHubId(requestedInstallationId)) {
       throw new HttpError(400, 'GitHub installation ID is invalid');
     }
     if (parsed.data.setup_action === 'request') {
+      if (wantsBrowserNavigation(request.get('accept'))) return redirectToGitHubIntegration(response, 'pending');
       response.status(202).json({ status: 'pending_approval', message: 'Organization approval is pending; the installation is not yet available.' });
       return;
     }
@@ -234,7 +243,13 @@ export function createGitHubInstallationRouter(overrides: Partial<GitHubInstalla
         principal.sessionId,
         routeInstallationId(requestedInstallationId),
       );
-    } catch (error: unknown) { installationCallbackError(error); }
+    } catch (error: unknown) {
+      if (wantsBrowserNavigation(request.get('accept'))) {
+        redirectToGitHubIntegration(response, error instanceof OAuthStateError ? 'expired' : 'error');
+        return;
+      }
+      installationCallbackError(error);
+    }
     const url = new URL('https://github.com/login/oauth/authorize');
     url.searchParams.set('client_id', configuration.clientId);
     url.searchParams.set('redirect_uri', configuration.authorizationCallbackUrl);
@@ -293,8 +308,15 @@ export function createGitHubInstallationRouter(overrides: Partial<GitHubInstalla
         githubAccountId: githubIdBigInt(verifiedUserInstallation.accountId),
       };
       await installations.associateVerifiedInstallation(principal.userId, verified, repositories);
+      if (wantsBrowserNavigation(request.get('accept'))) return redirectToGitHubIntegration(response, 'installed');
       response.json({ verified: true, installationId: state.installationId, repositoryCount: repositories.length });
-    } catch (error: unknown) { installationCallbackError(error); }
+    } catch (error: unknown) {
+      if (wantsBrowserNavigation(request.get('accept'))) {
+        redirectToGitHubIntegration(response, parsed.data.error === 'access_denied' ? 'denied' : error instanceof OAuthStateError ? 'expired' : 'error');
+        return;
+      }
+      installationCallbackError(error);
+    }
   }));
 
   router.get('/', requireUser, asyncHandler(async (request, response) => {
