@@ -316,6 +316,55 @@ export class GitHubInstallationService {
       githubInstallationId: selection.userInstallation.installation.githubInstallationId.toString(),
     }));
   }
+
+  async findSelectedRepositoryForUser(userId: string, externalRepositoryId: string) {
+    const githubRepositoryId = githubIdBigInt(externalRepositoryId);
+    const selection = await this.db.userRepository.findFirst({
+      // Cached accessibility is not authorization. M4 rechecks this selected row
+      // against GitHub before exposing metadata or using it for PR operations.
+      where: { userId, githubRepositoryId, userInstallation: { userId } },
+      include: { installationRepository: true, userInstallation: { include: { installation: true } } },
+    });
+    if (!selection) throw new GitHubInstallationNotFoundError();
+    return {
+      ...serializeRepository(selection.installationRepository),
+      installationId: selection.installationId,
+      githubInstallationId: selection.userInstallation.installation.githubInstallationId.toString(),
+    };
+  }
+
+  async updateSelectedRepositoryAccess(userId: string, externalInstallationId: string, externalRepositoryId: string, repository: InstallationRepository | null) {
+    const installation = await this.findOwned(userId, externalInstallationId);
+    const githubRepositoryId = githubIdBigInt(externalRepositoryId);
+    return this.db.$transaction(async (tx) => {
+      const owner = await tx.userGitHubInstallation.findUnique({
+        where: { userId_installationId: { userId, installationId: installation.id } }, select: { createdAt: true },
+      });
+      if (!owner) throw new GitHubInstallationNotFoundError();
+      const lockedOwner = await tx.userGitHubInstallation.updateMany({
+        where: { userId, installationId: installation.id }, data: { createdAt: owner.createdAt },
+      });
+      if (lockedOwner.count !== 1) throw new GitHubInstallationNotFoundError();
+      const selected = await tx.userRepository.findUnique({
+        where: { userId_installationId_githubRepositoryId: { userId, installationId: installation.id, githubRepositoryId } },
+        select: { githubRepositoryId: true },
+      });
+      if (!selected) throw new GitHubInstallationNotFoundError();
+      if (!repository) {
+        await tx.gitHubInstallationRepository.updateMany({
+          where: { installationId: installation.id, githubRepositoryId }, data: { accessible: false },
+        });
+        return null;
+      }
+      const row = await tx.gitHubInstallationRepository.update({
+        where: { installationId_githubRepositoryId: { installationId: installation.id, githubRepositoryId } },
+        data: { ownerLogin: repository.ownerLogin, name: repository.name, fullName: repository.fullName,
+          isPrivate: repository.isPrivate, htmlUrl: repository.htmlUrl, defaultBranch: repository.defaultBranch,
+          archived: repository.archived, accessible: true, lastSeenAt: new Date() },
+      });
+      return { ...serializeRepository(row), installationId: installation.id, githubInstallationId: installation.githubInstallationId.toString() };
+    });
+  }
 }
 
 export const githubInstallationService = new GitHubInstallationService(prisma);

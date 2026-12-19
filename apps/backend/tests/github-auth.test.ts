@@ -136,7 +136,7 @@ describe('GitHub Account linking ownership', () => {
     const tx = {
       account: { findFirst: vi.fn().mockResolvedValue({ providerAccountId: '123456' }), deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
       userRepository: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
-      userGitHubInstallation: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
+      userGitHubInstallation: { findMany: vi.fn().mockResolvedValue([]), deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
     };
     const db = {
       account: { findFirst: vi.fn().mockResolvedValue({ providerAccountId: '123456' }) },

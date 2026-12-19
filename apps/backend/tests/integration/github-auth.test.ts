@@ -4,7 +4,7 @@ import path from 'node:path';
 import express from 'express';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../../src/generated/prisma/client';
-import { Pool, type PoolClient } from 'pg';
+import { Client, Pool, type PoolClient } from 'pg';
 import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { errorHandler } from '../../src/middleware/error-handler';
@@ -21,6 +21,8 @@ import { GitHubInstallationService } from '../../src/modules/github-auth/github-
 import { GitHubAppClientError } from '../../src/modules/github-auth/github-app.client';
 import { GitHubOAuthStateStore } from '../../src/modules/github-auth/oauth-state';
 import { redis } from '../../src/lib/redis';
+import { createGitHubReviewRouter } from '../../src/modules/reviews/github-review.routes';
+import { GeminiProviderError, type ReviewGenerator } from '../../src/modules/reviews/gemini.service';
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) throw new Error('GitHub integration tests require TEST_DATABASE_URL');
@@ -32,6 +34,7 @@ const schemaName = `codesentinel_github_${process.pid}_${randomUUID().replaceAll
 const pool = new Pool({ connectionString: testDatabaseUrl, max: 1, connectionTimeoutMillis: 5_000 });
 const findAuthUser = vi.mocked(prisma.user.findUnique);
 const sessionIds = new Set<string>();
+const reviewRepoEnumeration = vi.fn();
 const oauthStateKeys = new Set<string>();
 const authUserRecords = new Map<string, { id: string; email: string; sessionVersion: number; emailVerifiedAt: Date }>();
 let migrationClient: PoolClient | undefined;
@@ -65,6 +68,7 @@ interface InstallationScenario {
     suspendedAt: Date | null;
   } | null;
   appAccountId?: string;
+  headChangesDuringReview?: boolean;
   repositories?: Array<{
     id: string;
     ownerLogin: string;
@@ -79,6 +83,28 @@ interface InstallationScenario {
 
 async function migrationSql(directory: string): Promise<string> {
   return readFile(path.resolve(process.cwd(), `prisma/migrations/${directory}/migration.sql`), 'utf8');
+}
+
+async function waitForBlockedQuery(queryFragment: string, waitEvent?: string, timeoutMs = 7_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const result = await pool.query<{ query: string; wait_event: string | null }>(`
+      SELECT query, wait_event
+      FROM pg_stat_activity
+      WHERE datname = current_database() AND pid <> pg_backend_pid() AND wait_event_type = 'Lock'
+    `);
+    if (result.rows.some((row) => row.query.includes(queryFragment) && (!waitEvent || row.wait_event === waitEvent))) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out waiting for PostgreSQL lock activity: ${queryFragment}`);
+}
+
+function reviewOutput(title: string) {
+  return { summary: `${title} summary`, overallRisk: 'low' as const, findings: [{
+    severity: 'medium' as const, category: 'bug' as const, title, description: 'An issue was detected.',
+    recommendation: 'Review the changed line.', filePath: 'src/input.ts', lineNumber: 2,
+    evidence: 'const valid = validate(input);', confidence: 'medium' as const,
+  }] };
 }
 
 async function createUser() {
@@ -111,7 +137,7 @@ function trackedStates() {
   };
 }
 
-function appFor(userId?: string, scenario: InstallationScenario = {}) {
+function appFor(userId?: string, scenario: InstallationScenario = {}, reviewGenerator?: ReviewGenerator) {
   const app = express();
   const states = trackedStates();
   const listedInstallation = scenario.listedInstallation === undefined
@@ -184,12 +210,46 @@ function appFor(userId?: string, scenario: InstallationScenario = {}) {
       requireUser: requireAuthenticatedUser,
     },
   }));
+  const reviewPr = {
+    number: 17, title: 'Guard input validation', url: 'https://github.com/acme/engine/pull/17', state: 'open' as const,
+    draft: false, author: 'integration-user', headSha: 'a'.repeat(40), headBranch: 'fix/input',
+    baseSha: 'b'.repeat(40), baseBranch: 'main', changedFiles: 1,
+  };
+  let getPullRequestCalls = 0;
+  const reviewAppClient = {
+    getInstallation: vi.fn().mockResolvedValue({ id: '700000001', app_id: '424242', account: { id: '200000002', login: 'acme', type: 'Organization' }, repository_selection: 'selected', suspended_at: null }),
+    createInstallationAccessToken: vi.fn().mockResolvedValue({ token: 'ghs-review-test-token', expiresAt: new Date(Date.now() + 60_000) }),
+    getInstallationRepositoryById: vi.fn().mockImplementation(async (_token: string, repositoryId: string) => {
+      const repository = repositories().find((item) => item.id === repositoryId);
+      if (!repository) throw new GitHubAppClientError('unavailable');
+      return repository;
+    }),
+    listInstallationRepositories: reviewRepoEnumeration.mockImplementation(async () => repositories()),
+    listPullRequests: vi.fn().mockResolvedValue([reviewPr]),
+    getPullRequest: vi.fn().mockImplementation(async () => {
+      getPullRequestCalls += 1;
+      if (scenario.headChangesDuringReview && getPullRequestCalls > 1) return { ...reviewPr, headSha: 'c'.repeat(40) };
+      return reviewPr;
+    }),
+    listPullRequestFiles: vi.fn().mockResolvedValue([{ filename: 'src/input.ts', status: 'modified', additions: 1, deletions: 0, changes: 1, patch: '@@ -1,1 +1,2 @@\n const oldValue = true;\n+const valid = validate(input);' }]),
+  };
+  const reviewRouter = createGitHubReviewRouter({
+    installations: githubInstallations,
+    appClient: reviewAppClient,
+    generator: reviewGenerator ?? { generate: vi.fn().mockResolvedValue({ summary: 'Input validation was added.', overallRisk: 'low', findings: [{
+      severity: 'medium', category: 'bug', title: 'Validation result is not used', description: 'The result should gate the operation.',
+      recommendation: 'Return when validation fails.', filePath: 'src/input.ts', lineNumber: 2, evidence: 'const valid = validate(input);', confidence: 'medium',
+    }] }) },
+    database: database!, redisClient: redis, rateLimit: 100, githubConfigured: true, geminiConfigured: true, model: 'test-model',
+  });
+  app.use('/api/v1/github/repositories', reviewRouter);
+  app.use('/api/v1/reviews', reviewRouter);
   app.use(errorHandler);
   return app;
 }
 
-async function authenticatedAgent(userId: string, scenario: InstallationScenario = {}) {
-  const agent = request.agent(appFor(userId, scenario));
+async function authenticatedAgent(userId: string, scenario: InstallationScenario = {}, reviewGenerator?: ReviewGenerator) {
+  const agent = request.agent(appFor(userId, scenario, reviewGenerator));
   const session = await agent.post('/test/session').expect(201);
   return { agent, csrfToken: session.body.csrfToken as string };
 }
@@ -217,6 +277,7 @@ describe('M3.1 GitHub account-linking integration', () => {
       '20261217150000_m3_auth_foundation',
       '20261218100000_m31_github_account_per_user',
       '20261218180000_m32_github_app_installations',
+      '20261219120000_m4_pr_reviews',
     ];
     for (const migration of migrations) await migrationClient.query(await migrationSql(migration));
     await migrationClient.query('RESET search_path');
@@ -247,7 +308,9 @@ describe('M3.1 GitHub account-linking integration', () => {
   });
 
   beforeEach(async () => {
+    reviewRepoEnumeration.mockClear();
     findAuthUser.mockClear();
+    await database!.review.deleteMany();
     await database!.userRepository.deleteMany();
     await database!.userGitHubInstallation.deleteMany();
     await database!.gitHubInstallationRepository.deleteMany();
@@ -355,6 +418,203 @@ describe('M3.1 GitHub account-linking integration', () => {
     expect(await database!.account.findFirst({ where: { userId: secondUser.id, provider: 'github' } })).toMatchObject({ providerAccountId: 'second-github-id' });
   });
 
+  it('preserves completed M4 review history when the owner disconnects GitHub', async () => {
+    const user = await createUser();
+    await githubAccounts.link(user.id, 'disconnect-history-github-id');
+    await githubInstallations.associateVerifiedInstallation(user.id, {
+      id: '700000001', appId: '424242', accountId: '200000002', accountLogin: 'acme', accountType: 'Organization',
+      repositorySelection: 'selected', suspendedAt: null, githubInstallationId: 700000001n, githubAccountId: 200000002n,
+    }, [{ id: '900000001', ownerLogin: 'acme', name: 'engine', fullName: 'acme/engine', isPrivate: true,
+      htmlUrl: 'https://github.com/acme/engine', defaultBranch: 'main', archived: false }]);
+    await githubInstallations.replaceSelection(user.id, '700000001', ['900000001']);
+    const { agent, csrfToken } = await authenticatedAgent(user.id);
+    const created = await agent.post('/api/v1/github/repositories/900000001/pull-requests/17/reviews').set('X-CSRF-Token', csrfToken).expect(201);
+    const reviewId = created.body.review.id as string;
+    expect(created.body.review.findings).toHaveLength(1);
+
+    const otherUser = await createUser();
+    await githubInstallations.associateVerifiedInstallation(otherUser.id, {
+      id: '700000002', appId: '424242', accountId: '200000003', accountLogin: 'other-org', accountType: 'Organization',
+      repositorySelection: 'selected', suspendedAt: null, githubInstallationId: 700000002n, githubAccountId: 200000003n,
+    }, [{ id: '900000002', ownerLogin: 'other-org', name: 'private-engine', fullName: 'other-org/private-engine', isPrivate: true,
+      htmlUrl: 'https://github.com/other-org/private-engine', defaultBranch: 'main', archived: false }]);
+
+    const metadataClient = await pool.connect();
+    try {
+      await metadataClient.query(`SET search_path TO "${schemaName}"`);
+      const constraint = await metadataClient.query(`
+        SELECT c.confdeltype::text AS action, array_to_string(c.confdelsetcols, ',') AS delete_columns, a.attnum::text AS installation_attnum
+        FROM pg_constraint c
+        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attname = 'installationId'
+        WHERE c.conname = 'Review_requestedByUserId_installationId_fkey'
+          AND c.conrelid = '"${schemaName}"."Review"'::regclass
+      `);
+      expect(constraint.rows).toHaveLength(1);
+      expect(constraint.rows[0]).toMatchObject({ action: 'n' });
+      expect(constraint.rows[0]?.delete_columns).toBe(constraint.rows[0]?.installation_attnum);
+    } finally {
+      await metadataClient.query('RESET search_path');
+      metadataClient.release();
+    }
+
+    await agent.delete('/api/v1/github/connection').set('X-CSRF-Token', csrfToken).expect(204);
+    expect(await database!.account.findFirst({ where: { userId: user.id, provider: 'github' } })).toBeNull();
+    expect(await database!.userGitHubInstallation.count({ where: { userId: user.id } })).toBe(0);
+    const historical = await database!.review.findUnique({ where: { id: reviewId }, include: { findings: true } });
+    expect(historical).toMatchObject({ requestedByUserId: user.id, installationId: null, githubRepositoryId: 900000001n, status: 'COMPLETED' });
+    expect(historical!.findings).toHaveLength(1);
+    expect((await agent.get(`/api/v1/reviews/${reviewId}`).expect(200)).body.review.id).toBe(reviewId);
+    const otherAgent = await authenticatedAgent(otherUser.id);
+    await otherAgent.agent.get(`/api/v1/reviews/${reviewId}`).expect(404);
+    expect(await database!.userGitHubInstallation.findUnique({ where: { userId_installationId: { userId: otherUser.id, installationId: (await database!.gitHubInstallation.findUnique({ where: { githubInstallationId: 700000002n } }))!.id } } })).not.toBeNull();
+    expect(await database!.gitHubInstallationRepository.findUnique({ where: { installationId_githubRepositoryId: { installationId: (await database!.gitHubInstallation.findUnique({ where: { githubInstallationId: 700000002n } }))!.id, githubRepositoryId: 900000002n } } })).not.toBeNull();
+  });
+
+  it('fails an active review on disconnect and rejects its late Gemini response', async () => {
+    const user = await createUser();
+    await githubAccounts.link(user.id, '987654321');
+    await githubInstallations.associateVerifiedInstallation(user.id, {
+      id: '700000001', appId: '424242', accountId: '200000002', accountLogin: 'acme', accountType: 'Organization',
+      repositorySelection: 'selected', suspendedAt: null, githubInstallationId: 700000001n, githubAccountId: 200000002n,
+    }, [{ id: '900000001', ownerLogin: 'acme', name: 'engine', fullName: 'acme/engine', isPrivate: true,
+      htmlUrl: 'https://github.com/acme/engine', defaultBranch: 'main', archived: false }]);
+    await githubInstallations.replaceSelection(user.id, '700000001', ['900000001']);
+    const historyAgent = await authenticatedAgent(user.id);
+    const completedResponse = await historyAgent.agent.post('/api/v1/github/repositories/900000001/pull-requests/17/reviews')
+      .set('X-CSRF-Token', historyAgent.csrfToken).expect(201);
+    const historicalReviewId = completedResponse.body.review.id as string;
+
+    let markStarted!: () => void;
+    let releaseGeneration!: (value: ReturnType<typeof reviewOutput>) => void;
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
+    const generation = new Promise<ReturnType<typeof reviewOutput>>((resolve) => { releaseGeneration = resolve; });
+    const generator: ReviewGenerator = { generate: async () => { markStarted(); return generation; } };
+    const activeAgent = await authenticatedAgent(user.id, {}, generator);
+    const reviewResponse = activeAgent.agent.post('/api/v1/github/repositories/900000001/pull-requests/17/reviews')
+      .set('X-CSRF-Token', activeAgent.csrfToken).then((response) => response);
+    try {
+      await started;
+      const activeReview = await database!.review.findFirst({ where: { requestedByUserId: user.id, status: 'IN_PROGRESS' } });
+      expect(activeReview).not.toBeNull();
+
+      await activeAgent.agent.delete('/api/v1/github/connection').set('X-CSRF-Token', activeAgent.csrfToken).expect(204);
+      expect(await database!.review.findUnique({ where: { id: activeReview!.id } })).toMatchObject({
+        status: 'FAILED', failureCode: 'GITHUB_DISCONNECTED', leaseExpiresAt: null,
+      });
+
+      releaseGeneration(reviewOutput('Late after disconnect'));
+      expect((await reviewResponse).status).toBe(409);
+      expect(await database!.review.findUnique({ where: { id: activeReview!.id }, include: { findings: true } })).toMatchObject({
+        status: 'FAILED', failureCode: 'GITHUB_DISCONNECTED', findings: [],
+      });
+      const historical = await historyAgent.agent.get(`/api/v1/reviews/${historicalReviewId}`).expect(200);
+      expect(historical.body.review.findings).toHaveLength(1);
+    } finally {
+      releaseGeneration(reviewOutput('Cleanup late response'));
+      await Promise.race([reviewResponse.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 2_000))]);
+    }
+  }, 30_000);
+
+  it('makes review creation wait for a disconnect that already owns the association lock', async () => {
+    const user = await createUser();
+    await githubAccounts.link(user.id, '987654321');
+    await githubInstallations.associateVerifiedInstallation(user.id, {
+      id: '700000001', appId: '424242', accountId: '200000002', accountLogin: 'acme', accountType: 'Organization',
+      repositorySelection: 'selected', suspendedAt: null, githubInstallationId: 700000001n, githubAccountId: 200000002n,
+    }, [{ id: '900000001', ownerLogin: 'acme', name: 'engine', fullName: 'acme/engine', isPrivate: true,
+      htmlUrl: 'https://github.com/acme/engine', defaultBranch: 'main', archived: false }]);
+    await githubInstallations.replaceSelection(user.id, '700000001', ['900000001']);
+
+    const triggerName = 'pause_disconnect_selection_delete';
+    const functionName = 'pause_disconnect_selection_delete_fn';
+    await pool.query(`CREATE FUNCTION "${schemaName}"."${functionName}"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(17031, 4711); RETURN OLD; END $$`);
+    await pool.query(`CREATE TRIGGER "${triggerName}" BEFORE DELETE ON "${schemaName}"."UserRepository" FOR EACH ROW EXECUTE FUNCTION "${schemaName}"."${functionName}"()`);
+    const pauseClient = new Client({ connectionString: testDatabaseUrl });
+    await pauseClient.connect();
+    await pauseClient.query('SELECT pg_advisory_lock(17031, 4711)');
+    const { agent, csrfToken } = await authenticatedAgent(user.id);
+    const disconnectResponse = agent.delete('/api/v1/github/connection').set('X-CSRF-Token', csrfToken).then((response) => response);
+    let reviewResponse: Promise<{ status: number }> | undefined;
+    let advisoryLockHeld = true;
+    try {
+      await waitForBlockedQuery('UserRepository', 'advisory');
+      reviewResponse = agent.post('/api/v1/github/repositories/900000001/pull-requests/17/reviews')
+        .set('X-CSRF-Token', csrfToken).then((response) => response);
+      await waitForBlockedQuery('UserGitHubInstallation', 'transactionid');
+
+      await pauseClient.query('SELECT pg_advisory_unlock(17031, 4711)');
+      advisoryLockHeld = false;
+      expect((await disconnectResponse).status).toBe(204);
+      expect((await reviewResponse).status).toBe(404);
+      expect(await database!.review.count({ where: { requestedByUserId: user.id, status: 'IN_PROGRESS' } })).toBe(0);
+    } finally {
+      if (advisoryLockHeld) await pauseClient.query('SELECT pg_advisory_unlock(17031, 4711)').catch(() => undefined);
+      await pauseClient.end();
+      await Promise.race([disconnectResponse.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 2_000))]);
+      if (reviewResponse) await Promise.race([reviewResponse.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 2_000))]);
+      await pool.query(`DROP TRIGGER IF EXISTS "${triggerName}" ON "${schemaName}"."UserRepository"`);
+      await pool.query(`DROP FUNCTION IF EXISTS "${schemaName}"."${functionName}"()`);
+    }
+  }, 30_000);
+
+  it('makes disconnect fail a review whose creation transaction acquired the association lock first', async () => {
+    const user = await createUser();
+    await githubAccounts.link(user.id, '987654321');
+    await githubInstallations.associateVerifiedInstallation(user.id, {
+      id: '700000001', appId: '424242', accountId: '200000002', accountLogin: 'acme', accountType: 'Organization',
+      repositorySelection: 'selected', suspendedAt: null, githubInstallationId: 700000001n, githubAccountId: 200000002n,
+    }, [{ id: '900000001', ownerLogin: 'acme', name: 'engine', fullName: 'acme/engine', isPrivate: true,
+      htmlUrl: 'https://github.com/acme/engine', defaultBranch: 'main', archived: false }]);
+    await githubInstallations.replaceSelection(user.id, '700000001', ['900000001']);
+
+    const triggerName = 'pause_review_insert';
+    const functionName = 'pause_review_insert_fn';
+    await pool.query(`CREATE FUNCTION "${schemaName}"."${functionName}"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(17031, 4712); RETURN NEW; END $$`);
+    await pool.query(`CREATE TRIGGER "${triggerName}" BEFORE INSERT ON "${schemaName}"."Review" FOR EACH ROW EXECUTE FUNCTION "${schemaName}"."${functionName}"()`);
+    const pauseClient = new Client({ connectionString: testDatabaseUrl });
+    await pauseClient.connect();
+    await pauseClient.query('SELECT pg_advisory_lock(17031, 4712)');
+    let advisoryLockHeld = true;
+    let markGenerationStarted!: () => void;
+    let releaseGeneration!: (value: ReturnType<typeof reviewOutput>) => void;
+    const generationStarted = new Promise<void>((resolve) => { markGenerationStarted = resolve; });
+    const generation = new Promise<ReturnType<typeof reviewOutput>>((resolve) => { releaseGeneration = resolve; });
+    const generator: ReviewGenerator = { generate: async () => { markGenerationStarted(); return generation; } };
+    const { agent, csrfToken } = await authenticatedAgent(user.id, {}, generator);
+    const reviewResponse = agent.post('/api/v1/github/repositories/900000001/pull-requests/17/reviews')
+      .set('X-CSRF-Token', csrfToken).then((response) => response);
+    let disconnectResponse: Promise<{ status: number }> | undefined;
+    try {
+      await waitForBlockedQuery('INSERT', 'advisory');
+      disconnectResponse = agent.delete('/api/v1/github/connection').set('X-CSRF-Token', csrfToken)
+        .then((response) => response);
+      await waitForBlockedQuery('UserGitHubInstallation', 'transactionid');
+
+      await pauseClient.query('SELECT pg_advisory_unlock(17031, 4712)');
+      advisoryLockHeld = false;
+      await generationStarted;
+      const review = await database!.review.findFirst({ where: { requestedByUserId: user.id, status: 'IN_PROGRESS' } });
+      expect(review).not.toBeNull();
+      expect((await disconnectResponse).status).toBe(204);
+      expect(await database!.review.findUnique({ where: { id: review!.id } })).toMatchObject({
+        status: 'FAILED', failureCode: 'GITHUB_DISCONNECTED', leaseExpiresAt: null,
+      });
+      releaseGeneration(reviewOutput('Late after creation then disconnect'));
+      expect((await reviewResponse).status).toBe(409);
+      expect(await database!.review.findUnique({ where: { id: review!.id }, include: { findings: true } })).toMatchObject({
+        status: 'FAILED', failureCode: 'GITHUB_DISCONNECTED', findings: [],
+      });
+    } finally {
+      releaseGeneration(reviewOutput('Cleanup late response'));
+      if (advisoryLockHeld) await pauseClient.query('SELECT pg_advisory_unlock(17031, 4712)').catch(() => undefined);
+      await pauseClient.end();
+      await Promise.race([reviewResponse.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 2_000))]);
+      if (disconnectResponse) await Promise.race([disconnectResponse.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 2_000))]);
+      await pool.query(`DROP TRIGGER IF EXISTS "${triggerName}" ON "${schemaName}"."Review"`);
+      await pool.query(`DROP FUNCTION IF EXISTS "${schemaName}"."${functionName}"()`);
+    }
+  }, 30_000);
+
   it('verifies an installation, syncs repositories, and restricts selection and access by CodeSentinel user', async () => {
     const user = await createUser();
     await githubAccounts.link(user.id, '987654321');
@@ -423,6 +683,218 @@ describe('M3.1 GitHub account-linking integration', () => {
     expect(historical).toMatchObject({ accessible: false, fullName: 'new-owner/renamed-engine' });
     scenario.repositories = [];
     expect((await agent.get('/api/v1/github/repositories/selected').expect(200)).body.repositories).toEqual([]);
+    expect(await database!.userRepository.count({ where: { userId: user.id, installationId: installation!.id } })).toBe(1);
+  });
+
+  it('lists pull requests and persists a validated, private-data-safe manual review for selected repositories', async () => {
+    const user = await createUser();
+    await githubAccounts.link(user.id, '987654321');
+    await githubInstallations.associateVerifiedInstallation(user.id, {
+      id: '700000001', appId: '424242', accountId: '200000002', accountLogin: 'acme', accountType: 'Organization',
+      repositorySelection: 'selected', suspendedAt: null, githubInstallationId: 700000001n, githubAccountId: 200000002n,
+    }, [{ id: '900000001', ownerLogin: 'acme', name: 'engine', fullName: 'acme/engine', isPrivate: true,
+      htmlUrl: 'https://github.com/acme/engine', defaultBranch: 'main', archived: false }]);
+    await githubInstallations.replaceSelection(user.id, '700000001', ['900000001']);
+    const { agent, csrfToken } = await authenticatedAgent(user.id);
+    const pullRequestResponse = await agent.get('/api/v1/github/repositories/900000001/pull-requests').expect(200);
+    expect(pullRequestResponse.body.pullRequests).toEqual([expect.objectContaining({ number: 17, headSha: 'a'.repeat(40) })]);
+    const response = await agent.post('/api/v1/github/repositories/900000001/pull-requests/17/reviews').set('X-CSRF-Token', csrfToken);
+    expect(response.status, response.body.error?.message).toBe(201);
+    expect(response.body.review).toMatchObject({ status: 'COMPLETED', filesReviewed: 1, filesSkipped: 0, partialCoverage: false, geminiModel: 'test-model' });
+    expect(response.body.review.findings).toEqual([expect.objectContaining({ filePath: 'src/input.ts', startLine: 2, confidence: 'medium' })]);
+    const serialized = JSON.stringify(response.body);
+    expect(serialized).not.toContain('ghs-review-test-token');
+    expect(serialized).not.toContain('const oldValue');
+    expect(await database!.review.count({ where: { requestedByUserId: user.id } })).toBe(1);
+    const otherUser = await createUser();
+    await agent.get(`/api/v1/reviews/${response.body.review.id}`).expect(200);
+    const otherAgent = await authenticatedAgent(otherUser.id);
+    await otherAgent.agent.get(`/api/v1/reviews/${response.body.review.id}`).expect(404);
+    expect(reviewRepoEnumeration).not.toHaveBeenCalled();
+    expect(response.body.analysisDisclaimer).toContain('AI-generated analysis');
+  });
+
+  it('recovers expired review leases, refuses live leases, and prevents concurrent active duplicates', async () => {
+    const user = await createUser();
+    await githubAccounts.link(user.id, '987654321');
+    await githubInstallations.associateVerifiedInstallation(user.id, {
+      id: '700000001', appId: '424242', accountId: '200000002', accountLogin: 'acme', accountType: 'Organization',
+      repositorySelection: 'selected', suspendedAt: null, githubInstallationId: 700000001n, githubAccountId: 200000002n,
+    }, [{ id: '900000001', ownerLogin: 'acme', name: 'engine', fullName: 'acme/engine', isPrivate: true,
+      htmlUrl: 'https://github.com/acme/engine', defaultBranch: 'main', archived: false }]);
+    await githubInstallations.replaceSelection(user.id, '700000001', ['900000001']);
+    const { agent, csrfToken } = await authenticatedAgent(user.id);
+    const first = await agent.post('/api/v1/github/repositories/900000001/pull-requests/17/reviews').set('X-CSRF-Token', csrfToken).expect(201);
+    await database!.review.update({ where: { id: first.body.review.id }, data: { status: 'IN_PROGRESS', leaseExpiresAt: new Date(Date.now() + 60_000), completedAt: null } });
+    await agent.post('/api/v1/github/repositories/900000001/pull-requests/17/reviews').set('X-CSRF-Token', csrfToken).expect(409);
+    await database!.review.update({ where: { id: first.body.review.id }, data: { leaseExpiresAt: new Date(Date.now() - 1) } });
+    const recovered = await agent.post('/api/v1/github/repositories/900000001/pull-requests/17/reviews').set('X-CSRF-Token', csrfToken).expect(201);
+    expect(await database!.review.findUnique({ where: { id: first.body.review.id } })).toMatchObject({ status: 'FAILED', failureCode: 'PROCESS_INTERRUPTED', leaseExpiresAt: null });
+    expect(await database!.review.findUnique({ where: { id: recovered.body.review.id } })).toMatchObject({ status: 'COMPLETED', leaseExpiresAt: null });
+    await database!.review.update({ where: { id: recovered.body.review.id }, data: { status: 'IN_PROGRESS', leaseExpiresAt: new Date(Date.now() - 1), completedAt: null } });
+    const expiredDetail = await agent.get(`/api/v1/reviews/${recovered.body.review.id}`).expect(200);
+    expect(expiredDetail.body.review).toMatchObject({ status: 'FAILED', failureCode: 'PROCESS_INTERRUPTED', leaseExpiresAt: null });
+
+    let markStarted!: () => void;
+    let finishGeneration!: () => void;
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
+    const generationGate = new Promise<void>((resolve) => { finishGeneration = resolve; });
+    const generator: ReviewGenerator = { generate: async () => {
+      markStarted();
+      await generationGate;
+      return { summary: 'Input validation was added.', overallRisk: 'low', findings: [] };
+    } };
+    const concurrentAgent = request.agent(appFor(user.id, {}, generator));
+    await concurrentAgent.post('/test/session').expect(201);
+    const firstRequest = concurrentAgent.post('/api/v1/github/repositories/900000001/pull-requests/17/reviews').set('X-CSRF-Token', 'integration-test-csrf-token');
+    const firstResponsePromise = firstRequest.then((response) => response);
+    await started;
+    const secondResponse = await concurrentAgent.post('/api/v1/github/repositories/900000001/pull-requests/17/reviews').set('X-CSRF-Token', 'integration-test-csrf-token');
+    expect(secondResponse.status).toBe(409);
+    finishGeneration();
+    expect((await firstResponsePromise).status).toBe(201);
+  });
+
+  it('prevents a reclaimed late worker from writing findings or completing the new review', async () => {
+    const user = await createUser();
+    await githubAccounts.link(user.id, '987654321');
+    await githubInstallations.associateVerifiedInstallation(user.id, {
+      id: '700000001', appId: '424242', accountId: '200000002', accountLogin: 'acme', accountType: 'Organization',
+      repositorySelection: 'selected', suspendedAt: null, githubInstallationId: 700000001n, githubAccountId: 200000002n,
+    }, [{ id: '900000001', ownerLogin: 'acme', name: 'engine', fullName: 'acme/engine', isPrivate: true,
+      htmlUrl: 'https://github.com/acme/engine', defaultBranch: 'main', archived: false }]);
+    await githubInstallations.replaceSelection(user.id, '700000001', ['900000001']);
+    let signalAStarted!: () => void;
+    let signalBStarted!: () => void;
+    let releaseA!: (value: Awaited<ReturnType<ReviewGenerator['generate']>>) => void;
+    let releaseB!: (value: Awaited<ReturnType<ReviewGenerator['generate']>>) => void;
+    const startedA = new Promise<void>((resolve) => { signalAStarted = resolve; });
+    const startedB = new Promise<void>((resolve) => { signalBStarted = resolve; });
+    let generationNumber = 0;
+    const generator: ReviewGenerator = { generate: vi.fn().mockImplementation(() => {
+      generationNumber += 1;
+      if (generationNumber === 1) {
+        signalAStarted();
+        return new Promise((resolve) => { releaseA = resolve; });
+      }
+      signalBStarted();
+      return new Promise((resolve) => { releaseB = resolve; });
+    }) };
+    const agentA = request.agent(appFor(user.id, {}, generator));
+    const agentB = request.agent(appFor(user.id, {}, generator));
+    await agentA.post('/test/session').expect(201);
+    await agentB.post('/test/session').expect(201);
+    const csrfToken = 'integration-test-csrf-token';
+    const reviewAResponse = agentA.post('/api/v1/github/repositories/900000001/pull-requests/17/reviews').set('X-CSRF-Token', csrfToken).then((result) => result);
+    await startedA;
+    const reviewA = await database!.review.findFirst({ where: { requestedByUserId: user.id, status: 'IN_PROGRESS' } });
+    expect(reviewA).not.toBeNull();
+    await database!.review.update({ where: { id: reviewA!.id }, data: { leaseExpiresAt: new Date(Date.now() - 1) } });
+
+    const reviewBResponse = agentB.post('/api/v1/github/repositories/900000001/pull-requests/17/reviews').set('X-CSRF-Token', csrfToken).then((result) => result);
+    await startedB;
+    expect(await database!.review.findUnique({ where: { id: reviewA!.id } })).toMatchObject({ status: 'FAILED', failureCode: 'PROCESS_INTERRUPTED', leaseExpiresAt: null });
+    const reviewB = await database!.review.findFirst({ where: { requestedByUserId: user.id, status: 'IN_PROGRESS' } });
+    expect(reviewB).not.toBeNull();
+    const reviewBLease = reviewB!.leaseExpiresAt;
+    expect(await database!.review.count({ where: { requestedByUserId: user.id, status: 'IN_PROGRESS' } })).toBe(1);
+
+    const output = (title: string) => ({ summary: `${title} summary`, overallRisk: 'low' as const, findings: [{
+      severity: 'medium' as const, category: 'bug' as const, title, description: 'An issue was detected.',
+      recommendation: 'Review the changed line.', filePath: 'src/input.ts', lineNumber: 2,
+      evidence: 'const valid = validate(input);', confidence: 'medium' as const,
+    }] });
+    releaseA(output('Late review A finding'));
+    expect((await reviewAResponse).status).toBe(409);
+    expect(await database!.review.findUnique({ where: { id: reviewA!.id }, include: { findings: true } })).toMatchObject({
+      status: 'FAILED', failureCode: 'PROCESS_INTERRUPTED', findings: [],
+    });
+    expect(await database!.review.findUnique({ where: { id: reviewB!.id } })).toMatchObject({ status: 'IN_PROGRESS', leaseExpiresAt: reviewBLease });
+    expect((await database!.review.findUnique({ where: { id: reviewB!.id } }))?.completedAt).toBeNull();
+
+    releaseB(output('Current review B finding'));
+    expect((await reviewBResponse).status).toBe(201);
+    expect(await database!.review.findUnique({ where: { id: reviewB!.id }, include: { findings: true } })).toMatchObject({
+      status: 'COMPLETED', summary: 'Current review B finding summary', findings: [expect.objectContaining({ title: 'Current review B finding' })],
+    });
+    expect(await database!.review.count({ where: { requestedByUserId: user.id, status: 'IN_PROGRESS' } })).toBe(0);
+    expect(await database!.reviewFinding.count({ where: { reviewId: reviewA!.id } })).toBe(0);
+  });
+
+  it('persists a safe failed review status for an ordinary Gemini provider failure', async () => {
+    const user = await createUser();
+    await githubAccounts.link(user.id, '987654321');
+    await githubInstallations.associateVerifiedInstallation(user.id, {
+      id: '700000001', appId: '424242', accountId: '200000002', accountLogin: 'acme', accountType: 'Organization',
+      repositorySelection: 'selected', suspendedAt: null, githubInstallationId: 700000001n, githubAccountId: 200000002n,
+    }, [{ id: '900000001', ownerLogin: 'acme', name: 'engine', fullName: 'acme/engine', isPrivate: true,
+      htmlUrl: 'https://github.com/acme/engine', defaultBranch: 'main', archived: false }]);
+    await githubInstallations.replaceSelection(user.id, '700000001', ['900000001']);
+    const generator: ReviewGenerator = { generate: vi.fn().mockRejectedValue(new GeminiProviderError('rate_limited')) };
+    const { agent, csrfToken } = await authenticatedAgent(user.id, {}, generator);
+    await agent.post('/api/v1/github/repositories/900000001/pull-requests/17/reviews').set('X-CSRF-Token', csrfToken).expect(503);
+    expect(await database!.review.findFirst({ where: { requestedByUserId: user.id } })).toMatchObject({
+      status: 'FAILED', failureCode: 'AI_RATE_LIMITED', leaseExpiresAt: null,
+    });
+  });
+
+  it('rolls back finding writes when the review completion transaction fails', async () => {
+    const user = await createUser();
+    await githubAccounts.link(user.id, '987654321');
+    await githubInstallations.associateVerifiedInstallation(user.id, {
+      id: '700000001', appId: '424242', accountId: '200000002', accountLogin: 'acme', accountType: 'Organization',
+      repositorySelection: 'selected', suspendedAt: null, githubInstallationId: 700000001n, githubAccountId: 200000002n,
+    }, [{ id: '900000001', ownerLogin: 'acme', name: 'engine', fullName: 'acme/engine', isPrivate: true,
+      htmlUrl: 'https://github.com/acme/engine', defaultBranch: 'main', archived: false }]);
+    await githubInstallations.replaceSelection(user.id, '700000001', ['900000001']);
+    await pool.query(`CREATE FUNCTION "${schemaName}".fail_review_finding_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'integration rollback'; END $$`);
+    await pool.query(`CREATE TRIGGER fail_review_finding_insert BEFORE INSERT ON "${schemaName}"."ReviewFinding" FOR EACH ROW EXECUTE FUNCTION "${schemaName}".fail_review_finding_insert()`);
+    try {
+      const { agent, csrfToken } = await authenticatedAgent(user.id);
+      await agent.post('/api/v1/github/repositories/900000001/pull-requests/17/reviews').set('X-CSRF-Token', csrfToken).expect(503);
+      const review = await database!.review.findFirst({ where: { requestedByUserId: user.id }, include: { findings: true } });
+      expect(review).toMatchObject({ status: 'FAILED', failureCode: 'REVIEW_PERSISTENCE_FAILED', leaseExpiresAt: null, findings: [] });
+    } finally {
+      await pool.query(`DROP TRIGGER IF EXISTS fail_review_finding_insert ON "${schemaName}"."ReviewFinding"`);
+      await pool.query(`DROP FUNCTION IF EXISTS "${schemaName}".fail_review_finding_insert()`);
+    }
+  });
+
+  it('fails a review when the pull request head changes before persistence', async () => {
+    const user = await createUser();
+    await githubAccounts.link(user.id, '987654321');
+    await githubInstallations.associateVerifiedInstallation(user.id, {
+      id: '700000001', appId: '424242', accountId: '200000002', accountLogin: 'acme', accountType: 'Organization',
+      repositorySelection: 'selected', suspendedAt: null, githubInstallationId: 700000001n, githubAccountId: 200000002n,
+    }, [{ id: '900000001', ownerLogin: 'acme', name: 'engine', fullName: 'acme/engine', isPrivate: true,
+      htmlUrl: 'https://github.com/acme/engine', defaultBranch: 'main', archived: false }]);
+    await githubInstallations.replaceSelection(user.id, '700000001', ['900000001']);
+    const { agent, csrfToken } = await authenticatedAgent(user.id, { headChangesDuringReview: true });
+    await agent.post('/api/v1/github/repositories/900000001/pull-requests/17/reviews').set('X-CSRF-Token', csrfToken).expect(409);
+    expect(await database!.review.findFirst({ where: { requestedByUserId: user.id } })).toMatchObject({ status: 'FAILED', failureCode: 'PR_HEAD_CHANGED', leaseExpiresAt: null });
+  });
+
+  it('restores selected repository access by targeted lookup and denies revoked access without enumeration', async () => {
+    const user = await createUser();
+    const repositoryId = '900000001';
+    const installationId = '700000001';
+    const scenario: InstallationScenario = { identityId: '112233445', installationId, repositoryId };
+    await githubAccounts.link(user.id, '112233445');
+    const { agent, csrfToken } = await authenticatedAgent(user.id, scenario);
+    const start = await agent.post('/api/v1/github/installations/start').set('X-CSRF-Token', csrfToken).expect(302);
+    const state = new URL(start.headers.location as string).searchParams.get('state')!;
+    const setup = await agent.get('/api/v1/github/installations/setup').query({ state, setup_action: 'install', installation_id: installationId }).expect(302);
+    const authState = new URL(setup.headers.location as string).searchParams.get('state')!;
+    await agent.get('/api/v1/github/installations/authorization/callback').query({ state: authState, code: 'targeted-access' }).expect(200);
+    const installation = await database!.gitHubInstallation.findUnique({ where: { githubInstallationId: BigInt(installationId) } });
+    await agent.put(`/api/v1/github/installations/${installationId}/repositories/selection`).set('X-CSRF-Token', csrfToken).send({ repositoryIds: [repositoryId] }).expect(200);
+    await database!.gitHubInstallationRepository.update({ where: { installationId_githubRepositoryId: { installationId: installation!.id, githubRepositoryId: BigInt(repositoryId) } }, data: { accessible: false } });
+    await agent.get(`/api/v1/github/repositories/${repositoryId}/pull-requests`).expect(200);
+    expect(await database!.gitHubInstallationRepository.findUnique({ where: { installationId_githubRepositoryId: { installationId: installation!.id, githubRepositoryId: BigInt(repositoryId) } } })).toMatchObject({ accessible: true });
+
+    scenario.repositories = [];
+    await agent.get(`/api/v1/github/repositories/${repositoryId}/pull-requests`).expect(404);
+    expect(await database!.gitHubInstallationRepository.findUnique({ where: { installationId_githubRepositoryId: { installationId: installation!.id, githubRepositoryId: BigInt(repositoryId) } } })).toMatchObject({ accessible: false });
     expect(await database!.userRepository.count({ where: { userId: user.id, installationId: installation!.id } })).toBe(1);
   });
 

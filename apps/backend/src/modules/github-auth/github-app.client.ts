@@ -32,6 +32,14 @@ export interface InstallationRepository {
   archived: boolean;
 }
 
+export interface GitHubPullRequest {
+  number: number; title: string; url: string; state: 'open' | 'closed'; draft: boolean; author: string;
+  headSha: string; headBranch: string; baseSha: string; baseBranch: string; changedFiles?: number;
+}
+export interface GitHubPullRequestFile {
+  filename: string; status: string; additions: number; deletions: number; changes: number; patch?: string;
+}
+
 const identifierSchema = z.union([
   z.number().int().positive().refine(Number.isSafeInteger).transform(String),
   z.string().regex(/^[1-9]\d{0,18}$/),
@@ -58,8 +66,20 @@ const appInstallationSchema = z.object({
   repository_selection: z.enum(['all', 'selected']),
   suspended_at: z.string().datetime({ offset: true }).nullable().optional(),
 }).passthrough();
+const pullRequestSchema = z.object({
+  number: z.number().int().positive(), title: z.string().max(512), html_url: z.string().url(), state: z.enum(['open', 'closed']),
+  draft: z.boolean().optional().default(false), user: z.object({ login: z.string().max(255) }).passthrough(),
+  head: z.object({ sha: z.string().regex(/^[0-9a-f]{40}$/i), ref: z.string().max(255) }).passthrough(),
+  base: z.object({ sha: z.string().regex(/^[0-9a-f]{40}$/i), ref: z.string().max(255) }).passthrough(),
+  changed_files: z.number().int().nonnegative().optional(),
+}).passthrough();
+const pullRequestPageSchema = z.array(pullRequestSchema);
+const pullRequestFilesPageSchema = z.array(z.object({
+  filename: z.string().min(1).max(1024), status: z.enum(['added', 'removed', 'modified', 'renamed', 'copied', 'changed', 'unchanged']),
+  additions: z.number().int().nonnegative(), deletions: z.number().int().nonnegative(), changes: z.number().int().nonnegative(), patch: z.string().optional(),
+}).passthrough());
 
-export type GitHubAppClientFailure = 'rate_limited' | 'timeout' | 'unauthorized' | 'unavailable' | 'suspended' | 'provider' | 'invalid_id';
+export type GitHubAppClientFailure = 'rate_limited' | 'timeout' | 'unauthorized' | 'unavailable' | 'suspended' | 'provider' | 'invalid_id' | 'diff_too_large';
 
 export class GitHubAppClientError extends Error {
   constructor(readonly kind: GitHubAppClientFailure) {
@@ -111,7 +131,7 @@ export class GitHubAppClient {
     private readonly clock: () => number = Date.now,
   ) {}
 
-  async createInstallationAccessToken(installationId: string): Promise<InstallationAccessToken> {
+  async createInstallationAccessToken(installationId: string, overallSignal?: AbortSignal): Promise<InstallationAccessToken> {
     let installationBigInt: bigint;
     try { installationBigInt = githubIdBigInt(installationId); } catch { throw new GitHubAppClientError('invalid_id'); }
     const jwt = createGitHubAppJwt(this.configuration, Math.floor(this.clock() / 1000));
@@ -120,7 +140,7 @@ export class GitHubAppClient {
       response = await this.fetchImpl(`${GITHUB_API}/app/installations/${installationBigInt.toString()}/access_tokens`, {
         method: 'POST',
         redirect: 'error',
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal: this.requestSignal(overallSignal),
         headers: {
           Authorization: `Bearer ${jwt}`,
           Accept: 'application/vnd.github+json',
@@ -145,7 +165,7 @@ export class GitHubAppClient {
     return { token: token.data.token, expiresAt };
   }
 
-  async getInstallation(installationId: string) {
+  async getInstallation(installationId: string, overallSignal?: AbortSignal) {
     let numericId: bigint;
     try { numericId = githubIdBigInt(installationId); } catch { throw new GitHubAppClientError('invalid_id'); }
     const jwt = createGitHubAppJwt(this.configuration, Math.floor(this.clock() / 1000));
@@ -154,7 +174,7 @@ export class GitHubAppClient {
       response = await this.fetchImpl(`${GITHUB_API}/app/installations/${numericId.toString()}`, {
         method: 'GET',
         redirect: 'error',
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal: this.requestSignal(overallSignal),
         headers: {
           Authorization: `Bearer ${jwt}`,
           Accept: 'application/vnd.github+json',
@@ -216,5 +236,93 @@ export class GitHubAppClient {
       if (repositories.data.repositories.length === 0) throw new GitHubAppClientError('provider');
     }
     throw new GitHubAppClientError('provider');
+  }
+
+  async getInstallationRepositoryById(installationToken: string, repositoryId: string, overallSignal?: AbortSignal): Promise<InstallationRepository> {
+    let numericId: bigint;
+    try { numericId = githubIdBigInt(repositoryId); } catch { throw new GitHubAppClientError('invalid_id'); }
+    const response = await this.providerRequest(`${GITHUB_API}/repositories/${numericId.toString()}`, installationToken, overallSignal);
+    const parsed = repositorySchema.safeParse(await this.readJson(response));
+    if (!parsed.success || parsed.data.id !== repositoryId) throw new GitHubAppClientError('provider');
+    const repo = parsed.data;
+    return { id: repo.id, ownerLogin: repo.owner.login, name: repo.name, fullName: repo.full_name, isPrivate: repo.private,
+      htmlUrl: repo.html_url, defaultBranch: repo.default_branch ?? null, archived: repo.archived };
+  }
+
+  async listPullRequests(installationToken: string, owner: string, repository: string, state: 'open' | 'closed' | 'all', page: number, perPage: number, overallSignal?: AbortSignal): Promise<GitHubPullRequest[]> {
+    const response = await this.providerRequest(`${GITHUB_API}/repos/${this.repositoryPath(owner, repository)}/pulls?state=${state}&per_page=${perPage}&page=${page}`, installationToken, overallSignal);
+    const parsed = pullRequestPageSchema.safeParse(await this.readJson(response));
+    if (!parsed.success) throw new GitHubAppClientError('provider');
+    return parsed.data.map((item) => ({ number: item.number, title: item.title, url: item.html_url, state: item.state, draft: item.draft,
+      author: item.user.login, headSha: item.head.sha, headBranch: item.head.ref, baseSha: item.base.sha, baseBranch: item.base.ref,
+      ...(item.changed_files === undefined ? {} : { changedFiles: item.changed_files }) }));
+  }
+
+  async getPullRequest(installationToken: string, owner: string, repository: string, number: number, overallSignal?: AbortSignal): Promise<GitHubPullRequest> {
+    const response = await this.providerRequest(`${GITHUB_API}/repos/${this.repositoryPath(owner, repository)}/pulls/${number}`, installationToken, overallSignal);
+    const parsed = pullRequestSchema.safeParse(await this.readJson(response));
+    if (!parsed.success) throw new GitHubAppClientError('provider');
+    const item = parsed.data;
+    return { number: item.number, title: item.title, url: item.html_url, state: item.state, draft: item.draft,
+      author: item.user.login, headSha: item.head.sha, headBranch: item.head.ref, baseSha: item.base.sha, baseBranch: item.base.ref,
+      ...(item.changed_files === undefined ? {} : { changedFiles: item.changed_files }) };
+  }
+
+  async listPullRequestFiles(installationToken: string, owner: string, repository: string, number: number, expectedFiles?: number, overallSignal?: AbortSignal): Promise<GitHubPullRequestFile[]> {
+    const result: GitHubPullRequestFile[] = [];
+    let totalPatchBytes = 0;
+    for (let page = 1; page <= 30; page += 1) {
+      const response = await this.providerRequest(`${GITHUB_API}/repos/${this.repositoryPath(owner, repository)}/pulls/${number}/files?per_page=100&page=${page}`, installationToken, overallSignal);
+      const parsed = pullRequestFilesPageSchema.safeParse(await this.readJson(response));
+      if (!parsed.success) throw new GitHubAppClientError('provider');
+      for (const file of parsed.data) {
+        if (file.patch !== undefined) {
+          const patchBytes = Buffer.byteLength(file.patch, 'utf8');
+          if (patchBytes > 64 * 1024) throw new GitHubAppClientError('diff_too_large');
+          totalPatchBytes += patchBytes;
+          if (totalPatchBytes > 512 * 1024) {
+            throw new GitHubAppClientError('diff_too_large');
+          }
+        }
+      }
+      result.push(...parsed.data.map((item) => ({
+        filename: item.filename, status: item.status, additions: item.additions, deletions: item.deletions, changes: item.changes,
+        ...(item.patch === undefined ? {} : { patch: item.patch }),
+      })));
+      if (parsed.data.length < 100) {
+        if (expectedFiles !== undefined && result.length < expectedFiles) throw new GitHubAppClientError('provider');
+        return result;
+      }
+    }
+    if (expectedFiles !== undefined && result.length < expectedFiles) throw new GitHubAppClientError('provider');
+    return result;
+  }
+
+  private repositoryPath(owner: string, repository: string): string {
+    if (!/^[A-Za-z0-9_.-]{1,255}$/.test(owner) || !/^[A-Za-z0-9_.-]{1,255}$/.test(repository)) throw new GitHubAppClientError('invalid_id');
+    return `${encodeURIComponent(owner)}/${encodeURIComponent(repository)}`;
+  }
+
+  private requestSignal(overallSignal?: AbortSignal): AbortSignal {
+    const timeout = AbortSignal.timeout(this.timeoutMs);
+    return overallSignal ? AbortSignal.any([overallSignal, timeout]) : timeout;
+  }
+
+  private async providerRequest(url: string, token: string, overallSignal?: AbortSignal): Promise<Response> {
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url, { method: 'GET', redirect: 'error', headers: {
+        Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': GITHUB_API_VERSION, 'User-Agent': 'CodeSentinel',
+      }, signal: this.requestSignal(overallSignal) });
+    } catch (error: unknown) { throw mapRequestError(error); }
+    if (rateLimited(response)) throw new GitHubAppClientError('rate_limited');
+    if (response.status === 401) throw new GitHubAppClientError('unauthorized');
+    if (response.status === 404) throw new GitHubAppClientError('unavailable');
+    if (!response.ok) throw new GitHubAppClientError('provider');
+    return response;
+  }
+
+  private async readJson(response: Response): Promise<unknown> {
+    try { return await response.json() as unknown; } catch { throw new GitHubAppClientError('provider'); }
   }
 }

@@ -1,5 +1,6 @@
 import type { PrismaClient } from '../../generated/prisma/client';
 import { prisma } from '../../lib/prisma';
+import { lockUserInstallationsForDisconnect } from './installation-lock';
 
 const GITHUB_PROVIDER = 'github';
 
@@ -70,6 +71,13 @@ export class GitHubAccountService {
 
   async disconnect(userId: string): Promise<void> {
     await this.db.$transaction(async (tx) => {
+      const installations = await lockUserInstallationsForDisconnect(tx, userId);
+      if (installations.length) {
+        await tx.review.updateMany({
+          where: { requestedByUserId: userId, installationId: { in: installations.map(({ installationId }) => installationId) }, status: { in: ['PENDING', 'IN_PROGRESS'] } },
+          data: { status: 'FAILED', failureCode: 'GITHUB_DISCONNECTED', completedAt: new Date(), leaseExpiresAt: null },
+        });
+      }
       await tx.userRepository.deleteMany({ where: { userId } });
       await tx.userGitHubInstallation.deleteMany({ where: { userId } });
       await tx.account.deleteMany({ where: { userId, provider: GITHUB_PROVIDER } });

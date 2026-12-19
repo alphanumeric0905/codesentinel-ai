@@ -1,6 +1,6 @@
 # CodeSentinel AI
 
-CodeSentinel AI is an AI-powered GitHub code review platform. This repository begins with the project foundation and local development infrastructure; application features will be added in later milestones.
+CodeSentinel AI is an AI-powered GitHub code review platform. The backend provides email/password authentication, GitHub account and App installation linking, repository selection, and manual Gemini-powered pull request reviews. Local PostgreSQL and Redis services support the backend.
 
 ## Repository layout
 
@@ -32,4 +32,4 @@ Registration verification, verification resend, and password recovery return a g
 
 ## Project status
 
-Milestone 1 establishes repository structure, local PostgreSQL and Redis services, and initial architecture and health-check documentation. No frontend or backend application code is included yet.
+The backend baseline is Node.js 26 LTS. Manual reviews use the official Gemini SDK and require an optional server-side API key; M4 does not add a frontend or automatic review triggers.

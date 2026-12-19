@@ -29,19 +29,19 @@ enum UserAuthTokenPurpose {
 }
 
 model User {
-  id        String     @id @default(uuid()) @db.Uuid
-  email     String     @unique @db.VarChar(320)
-  name      String?    @db.VarChar(200)
-  passwordHash String? @db.VarChar(255)
-  emailVerifiedAt DateTime?
-  sessionVersion Int @default(0)
-  accounts  Account[]
-  reviews   Review[]
-  authTokens UserAuthToken[]
-  githubInstallations UserGitHubInstallation[]
+  id                   String                   @id @default(uuid()) @db.Uuid
+  email                String                   @unique @db.VarChar(320)
+  name                 String?                  @db.VarChar(200)
+  passwordHash         String?                  @db.VarChar(255)
+  emailVerifiedAt      DateTime?
+  sessionVersion       Int                      @default(0)
+  accounts             Account[]
+  reviews              Review[]
+  authTokens           UserAuthToken[]
+  githubInstallations  UserGitHubInstallation[]
   selectedRepositories UserRepository[]
-  createdAt DateTime   @default(now())
-  updatedAt DateTime   @updatedAt
+  createdAt            DateTime                 @default(now())
+  updatedAt            DateTime                 @updatedAt
 
   // A case-insensitive unique index is maintained by SQL migration because Prisma schema syntax
   // does not model expression indexes.
@@ -49,14 +49,14 @@ model User {
 }
 
 model UserAuthToken {
-  id         String @id @default(uuid()) @db.Uuid
-  userId     String @db.Uuid
-  tokenDigest String @unique @db.Char(64)
-  purpose    UserAuthTokenPurpose
-  expiresAt  DateTime
-  consumedAt DateTime?
-  createdAt  DateTime @default(now())
-  user       User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  id          String               @id @default(uuid()) @db.Uuid
+  userId      String               @db.Uuid
+  tokenDigest String               @unique @db.Char(64)
+  purpose     UserAuthTokenPurpose
+  expiresAt   DateTime
+  consumedAt  DateTime?
+  createdAt   DateTime             @default(now())
+  user        User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, purpose, expiresAt])
   @@index([purpose, expiresAt])
@@ -70,10 +70,10 @@ model Account {
   user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
+  // A SQL-only partial unique index limits each user to one GitHub account.
 
   @@unique([provider, providerAccountId])
   @@index([userId])
-  // A SQL-only partial unique index limits each user to one GitHub account.
 }
 
 model Repository {
@@ -93,27 +93,27 @@ model Repository {
 }
 
 model GitHubInstallation {
-  id                    String   @id @default(uuid()) @db.Uuid
-  githubInstallationId  BigInt   @unique
-  githubAccountId       BigInt
-  accountLogin          String   @db.VarChar(255)
-  accountType           String   @db.VarChar(32)
-  repositorySelection   String   @db.VarChar(16)
-  suspendedAt           DateTime?
-  verifiedAt            DateTime @default(now())
-  createdAt             DateTime @default(now())
-  updatedAt             DateTime @updatedAt
-  userAssociations      UserGitHubInstallation[]
-  repositories          GitHubInstallationRepository[]
+  id                   String                         @id @default(uuid()) @db.Uuid
+  githubInstallationId BigInt                         @unique
+  githubAccountId      BigInt
+  accountLogin         String                         @db.VarChar(255)
+  accountType          String                         @db.VarChar(32)
+  repositorySelection  String                         @db.VarChar(16)
+  suspendedAt          DateTime?
+  verifiedAt           DateTime                       @default(now())
+  createdAt            DateTime                       @default(now())
+  updatedAt            DateTime                       @updatedAt
+  userAssociations     UserGitHubInstallation[]
+  repositories         GitHubInstallationRepository[]
 
   @@index([githubAccountId])
 }
 
 model UserGitHubInstallation {
-  userId         String   @db.Uuid
-  installationId String   @db.Uuid
-  createdAt      DateTime @default(now())
-  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId         String             @db.Uuid
+  installationId String             @db.Uuid
+  createdAt      DateTime           @default(now())
+  user           User               @relation(fields: [userId], references: [id], onDelete: Cascade)
   installation   GitHubInstallation @relation(fields: [installationId], references: [id], onDelete: Cascade)
   selections     UserRepository[]
 
@@ -124,33 +124,34 @@ model UserGitHubInstallation {
 }
 
 model GitHubInstallationRepository {
-  installationId     String   @db.Uuid
+  installationId     String             @db.Uuid
   githubRepositoryId BigInt
-  ownerLogin          String   @db.VarChar(255)
-  name                String   @db.VarChar(255)
-  fullName            String   @db.VarChar(511)
-  isPrivate           Boolean
-  htmlUrl             String   @db.VarChar(2048)
-  defaultBranch       String?  @db.VarChar(255)
-  archived            Boolean  @default(false)
-  accessible          Boolean  @default(true)
-  lastSeenAt          DateTime @default(now())
-  createdAt           DateTime @default(now())
-  updatedAt           DateTime @updatedAt
-  installation        GitHubInstallation @relation(fields: [installationId], references: [id], onDelete: Cascade)
-  selectedBy          UserRepository[]
+  ownerLogin         String             @db.VarChar(255)
+  name               String             @db.VarChar(255)
+  fullName           String             @db.VarChar(511)
+  isPrivate          Boolean
+  htmlUrl            String             @db.VarChar(2048)
+  defaultBranch      String?            @db.VarChar(255)
+  archived           Boolean            @default(false)
+  accessible         Boolean            @default(true)
+  lastSeenAt         DateTime           @default(now())
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+  installation       GitHubInstallation @relation(fields: [installationId], references: [id], onDelete: Cascade)
+  selectedBy         UserRepository[]
+  reviews            Review[]           @relation("InstallationReviewOwnership")
 
   @@id([installationId, githubRepositoryId])
   @@index([githubRepositoryId, accessible])
 }
 
 model UserRepository {
-  userId             String   @db.Uuid
-  installationId     String   @db.Uuid
-  githubRepositoryId BigInt
-  selectedAt         DateTime @default(now())
-  user                User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  userInstallation   UserGitHubInstallation @relation(fields: [userId, installationId], references: [userId, installationId], onDelete: Cascade)
+  userId                 String                       @db.Uuid
+  installationId         String                       @db.Uuid
+  githubRepositoryId     BigInt
+  selectedAt             DateTime                     @default(now())
+  user                   User                         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userInstallation       UserGitHubInstallation       @relation(fields: [userId, installationId], references: [userId, installationId], onDelete: Cascade)
   installationRepository GitHubInstallationRepository @relation(fields: [installationId, githubRepositoryId], references: [installationId, githubRepositoryId], onDelete: Cascade)
 
   @@id([userId, installationId, githubRepositoryId])
@@ -158,22 +159,42 @@ model UserRepository {
 }
 
 model Review {
-  id                String        @id @default(uuid()) @db.Uuid
-  repositoryId      String        @db.Uuid
-  requestedByUserId String        @db.Uuid
-  pullRequestNumber Int
-  headSha           String        @db.VarChar(64)
-  baseSha           String        @db.VarChar(64)
-  status            ReviewStatus  @default(PENDING)
-  summary           String?       @db.Text
-  repository        Repository    @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
-  requestedBy       User          @relation(fields: [requestedByUserId], references: [id], onDelete: Restrict)
-  findings          ReviewFinding[]
-  createdAt         DateTime      @default(now())
-  updatedAt         DateTime      @updatedAt
+  // M4 active-review uniqueness and the owner-bound SET NULL installation-association
+  // foreign key are maintained in SQL because Prisma cannot model a subset SET NULL action.
+  id                     String                        @id @default(uuid()) @db.Uuid
+  repositoryId           String?                       @db.Uuid
+  installationId         String?                       @db.Uuid
+  githubRepositoryId     BigInt?
+  requestedByUserId      String                        @db.Uuid
+  pullRequestNumber      Int
+  headSha                String                        @db.VarChar(64)
+  baseSha                String                        @db.VarChar(64)
+  pullRequestTitle       String?                       @db.VarChar(512)
+  pullRequestUrl         String?                       @db.VarChar(2048)
+  baseBranch             String?                       @db.VarChar(255)
+  headBranch             String?                       @db.VarChar(255)
+  status                 ReviewStatus                  @default(PENDING)
+  summary                String?                       @db.Text
+  overallRisk            FindingSeverity?
+  geminiModel            String?                       @db.VarChar(120)
+  filesReviewed          Int                           @default(0)
+  filesSkipped           Int                           @default(0)
+  redactionsCount        Int                           @default(0)
+  invalidFindingsCount   Int                           @default(0)
+  partialCoverage        Boolean                       @default(false)
+  failureCode            String?                       @db.VarChar(64)
+  startedAt              DateTime?
+  leaseExpiresAt          DateTime?
+  completedAt            DateTime?
+  repository             Repository?                   @relation(fields: [repositoryId], references: [id], onDelete: SetNull)
+  installationRepository GitHubInstallationRepository? @relation("InstallationReviewOwnership", fields: [installationId, githubRepositoryId], references: [installationId, githubRepositoryId], onDelete: Restrict)
+  requestedBy            User                          @relation(fields: [requestedByUserId], references: [id], onDelete: Restrict)
+  findings               ReviewFinding[]
+  createdAt              DateTime                      @default(now())
+  updatedAt              DateTime                      @updatedAt
 
-  @@unique([repositoryId, pullRequestNumber, headSha])
   @@index([repositoryId, createdAt])
+  @@index([installationId, githubRepositoryId, createdAt])
   @@index([requestedByUserId, createdAt])
   @@index([status, createdAt])
 }
@@ -189,6 +210,8 @@ model ReviewFinding {
   startLine       Int
   endLine         Int?
   suggestedChange String?         @db.Text
+  evidence        String?         @db.Text
+  confidence      String?         @db.VarChar(16)
   review          Review          @relation(fields: [reviewId], references: [id], onDelete: Cascade)
   createdAt       DateTime        @default(now())
 

@@ -69,6 +69,9 @@ describe('PostgreSQL integrity constraints', () => {
     await client.query(await migrationSql('prisma/migrations/20261217120000_email_ascii_syntax/migration.sql'));
     await client.query(await migrationSql('prisma/migrations/20261217130000_deterministic_ascii_email_unique_index/migration.sql'));
     await client.query(await migrationSql('prisma/migrations/20261217150000_m3_auth_foundation/migration.sql'));
+    await client.query(await migrationSql('prisma/migrations/20261218100000_m31_github_account_per_user/migration.sql'));
+    await client.query(await migrationSql('prisma/migrations/20261218180000_m32_github_app_installations/migration.sql'));
+    await client.query(await migrationSql('prisma/migrations/20261219120000_m4_pr_reviews/migration.sql'));
   }, 30_000);
 
   afterAll(async () => {

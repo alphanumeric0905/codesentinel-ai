@@ -132,10 +132,13 @@ function routeParameter(value: string | string[] | undefined): string {
   return routeInstallationId(value);
 }
 
-async function refreshInstallationRepositories(
+export async function refreshInstallationRepositories(
   userId: string,
   externalId: string,
-  dependencies: GitHubInstallationRouterDependencies,
+  dependencies: {
+    installations: Pick<GitHubInstallationService, 'findOwned' | 'syncRepositories'>;
+    appClient: Pick<GitHubAppClient, 'getInstallation' | 'createInstallationAccessToken' | 'listInstallationRepositories'>;
+  },
 ) {
   const installation = await dependencies.installations.findOwned(userId, externalId);
   const providerInstallation = await dependencies.appClient.getInstallation(externalId);

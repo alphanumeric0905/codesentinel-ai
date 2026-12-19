@@ -1,12 +1,12 @@
 # CodeSentinel AI Backend
 
-The backend is a single TypeScript and Express API. It provides email/password authentication, email verification and recovery, Redis-backed sessions, GitHub account linking, GitHub App installation verification and repository selection, validated configuration, structured request logging, security middleware, PostgreSQL access through Prisma's PostgreSQL driver adapter, authenticated Redis connectivity, and dependency health endpoints. AI review workflows remain out of scope.
+The backend is a single TypeScript and Express API. It provides email/password authentication, email verification and recovery, Redis-backed sessions, GitHub account linking, GitHub App installation verification and repository selection, manual pull-request reviews through Gemini, validated configuration, structured request logging, security middleware, PostgreSQL access through Prisma's PostgreSQL driver adapter, authenticated Redis connectivity, and dependency health endpoints.
 
 ## Setup
 
 1. Start the project PostgreSQL and Redis services from the repository root.
 2. Copy `.env.example` to `.env` in `apps/backend` and set private values. Local development defaults connect to PostgreSQL at `localhost:5433` and Redis at `localhost:6379`.
-3. Use Node.js 20.19 or later, then install dependencies with `npm install` from `apps/backend`.
+3. Use Node.js 26 LTS or later (the project baseline is Node.js 26), then install dependencies with `npm install` from `apps/backend`.
 4. Generate the Prisma client and apply the initial migration with the commands below.
 5. Start the API in development mode.
 
@@ -55,6 +55,9 @@ The local `.env` file is ignored by Git. Never commit database URLs or Redis cre
 | `MAIL_FROM` | No | Sender name/address for authentication email. |
 | `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_CALLBACK_URL` | No | Configure all three together to enable GitHub App account linking. The callback must use `/api/v1/github/callback`; localhost HTTP or HTTPS is accepted. |
 | `GITHUB_APP_SLUG`, `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_INSTALL_SETUP_URL`, `GITHUB_APP_INSTALL_AUTH_CALLBACK_URL` | No | Configure all five together for installation verification and repository selection. Private key accepts PEM content or PEM with escaped `\\n`; callback and Setup URLs must use the documented M3.2 paths. |
+| `GEMINI_API_KEY` | No | Server-only Google Gemini API key. Leave blank to keep the service startable without AI review; review requests then return `503`. Never expose this value to clients or logs. |
+| `GEMINI_MODEL` | No | Gemini model name; defaults to `gemini-3.8-flash`. |
+| `GEMINI_REQUEST_TIMEOUT_MS` | No | Maximum Gemini request duration; defaults to `60000` milliseconds. |
 | `AUTH_*_IP_LIMIT`, `AUTH_*_ACCOUNT_LIMIT` | No | Separate per-minute IP and account/token limits for registration, login, email verification/resend, and password recovery. Defaults are listed in `.env.example`. |
 
 `src/config/env.schema.ts` contains pure Zod parsing; `src/config/env.ts` loads the local environment and validates it at application startup. Unit tests can exercise parsing without importing startup configuration or requiring a local `.env`. Configuration errors list variable names and validation messages, not submitted values.
@@ -186,13 +189,31 @@ GitHub installation, account, and repository IDs are stored as PostgreSQL `BIGIN
 
 The additive migration is `prisma/migrations/20261218180000_m32_github_app_installations`; it creates installation ownership, installation-scoped repository metadata, and per-user selections. It is not applied automatically. M3.2 enforces one CodeSentinel owner per installation; organization sharing between CodeSentinel users is not implemented. Other limitations: GitHub.com only; no frontend, webhooks, background jobs, automatic scans, GitHub writes, repository cloning, or PR retrieval. Installation access is revalidated when selected repositories are requested; there is no webhook-driven revocation sync between requests.
 
+## Manual pull-request reviews (M4)
+
+M4 adds authenticated list/detail endpoints and an explicit manual review request. Configure the M3.2 GitHub App settings with Metadata and Pull requests read-only permissions, then set `GEMINI_API_KEY` in the backend deployment secret store. No Gemini key is required to start the backend; without it, review creation returns `503`. The default model is `gemini-3.8-flash`, and `GEMINI_MODEL` can select another supported model. Requests use Google's official `@google/genai` SDK Interactions API with JSON schema output. The key is never returned, stored in PostgreSQL/Redis, or logged.
+
+| Method and path | Behavior |
+| --- | --- |
+| `GET /api/v1/github/repositories/{repositoryId}/pull-requests?state=open&page=1&perPage=30` | Lists GitHub pull requests for a currently selected repository. `state` accepts `open`, `closed`, or `all`; page is 1–30 and page size 1–100. |
+| `GET /api/v1/github/repositories/{repositoryId}/pull-requests/{number}` | Returns validated current pull request metadata for the caller's selected and freshly verified repository. |
+| `POST /api/v1/github/repositories/{repositoryId}/pull-requests/{number}/reviews` | Runs one bounded manual review against the current PR head. Requires CSRF protection, current repository selection/access, and an available Gemini key. A user is limited to five attempts per ten minutes. |
+| `GET /api/v1/github/repositories/{repositoryId}/reviews?page=1&perPage=20` | Lists the caller's reviews for a currently selected repository. |
+| `GET /api/v1/reviews/{reviewId}` | Returns an individual review only to its requesting CodeSentinel user. |
+
+The service verifies each caller-selected repository by GitHub repository ID using a short-lived installation token; PR operations do not enumerate all repositories in the installation. A bounded provider request budget is used, and transient provider errors return `503` without changing cached access. It does not persist GitHub user tokens or installation tokens. PR file pagination is bounded to GitHub's 3,000-file endpoint limit. At most 50 files and 512 KiB of diff are sent for review, with a 64 KiB per-file patch limit. Binary or patchless files are skipped. If files are skipped, secrets are redacted, or findings are rejected for invalid evidence, the stored response exposes `filesSkipped`, `redactionsCount`, `invalidFindingsCount`, and `partialCoverage`; an oversized patch is rejected with `413`. Likely credentials and keys are redacted from filenames and patch text before sending; filename aliases are mapped back to the provider path internally. Regex detection is best-effort and cannot identify every possible secret. Redaction preserves diff newlines and line markers. Raw diffs are held only in memory and never persisted or logged.
+
+Gemini output is parsed against a strict schema. Findings are retained only when their file path and added-side line match and evidence is a literal substring of the redacted added line after whitespace normalization; invalid citations are discarded and counted in `invalidFindingsCount`. The API labels its content as AI-generated analysis that is not independently verified fact. Results store PR metadata, summary, risk, safe failure code, coverage counts, model, and validated findings, but never diffs, tokens, request headers, or provider payloads. Reviews run synchronously and are not durable jobs. Each in-progress review has a bounded twenty-minute database lease; the conservative full-route bound is 16 minutes 30 seconds, including provider calls, six database statements at the configured maximum, Gemini, and final head verification. This leaves a conservative 3 minutes 30 seconds between the full-route bound and lease expiry. Expired leases are conditionally marked `FAILED` with `PROCESS_INTERRUPTED` before retry and when expired reviews are retrieved. The partial unique index still prevents duplicate active reviews. A later request can retry after the active attempt has completed, failed, or had its lease expire.
+
+The additive migration is `prisma/migrations/20261219120000_m4_pr_reviews`. It keeps historical M2 reviews and makes their legacy repository reference nullable so M4 reviews can reference the M3.2 installation repository without fabricating M2 repository records. Apply only after review and backup using the normal deployment migration process; this implementation does not apply it to the normal database automatically. The M4 implementation does not add frontend screens, webhooks, automatic reviews, GitHub write permissions, repository cloning, or durable queues.
+
 ## Architecture
 
 - `src/config/` — environment parsing and logger configuration.
 - `src/lib/` — shared Prisma and Redis clients.
 - `src/middleware/` — not-found and centralized error handling.
 - `src/modules/health/` — liveness and dependency readiness endpoints.
-- `src/modules/reviews/` — request validation for positive pull request and finding line values.
+- `src/modules/reviews/` — bounded PR diff preparation, secret redaction, Gemini structured review, and persisted review routes.
 - `src/modules/users/` — email normalization and the user storage/lookup boundary.
 - `src/utils/` — shared Express helpers.
 - `src/app.ts` — Express middleware and route composition.
