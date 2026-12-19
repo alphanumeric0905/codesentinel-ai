@@ -7,6 +7,8 @@ import { requireAuthenticatedUser } from '../auth/session';
 import { GitHubAccountConflictError, githubAccountService, type GitHubAccountService } from './github-account.service';
 import { githubAuthorizationClient, GitHubOAuthClientError, type GitHubAuthorizationClient } from './github-oauth.client';
 import { githubOAuthStateStore, OAuthStateError, type GitHubOAuthStateStore } from './oauth-state';
+import { createGitHubInstallationRouter, createSelectedRepositoriesHandler } from './github-installation.routes';
+import type { GitHubInstallationRouterDependencies } from './github-installation.routes';
 
 interface GitHubOAuthConfiguration {
   clientId?: string | undefined;
@@ -25,6 +27,7 @@ export interface GitHubRouterDependencies {
   github: GitHubAuthorizationClient;
   accounts: Pick<GitHubAccountService, 'link' | 'getConnection' | 'disconnect'>;
   requireUser: RequestHandler;
+  installationDependencies?: Partial<GitHubInstallationRouterDependencies>;
 }
 
 const defaultDependencies: GitHubRouterDependencies = {
@@ -37,6 +40,7 @@ const defaultDependencies: GitHubRouterDependencies = {
   github: githubAuthorizationClient,
   accounts: githubAccountService,
   requireUser: requireAuthenticatedUser,
+  installationDependencies: {},
 };
 
 const callbackQuerySchema = z.object({
@@ -132,6 +136,14 @@ export function createGitHubRouter(overrides: Partial<GitHubRouterDependencies> 
   router.delete('/connection', requireUser, asyncHandler(async (request, response) => {
     await accounts.disconnect(request.principal!.userId);
     response.status(204).end();
+  }));
+
+  router.get('/repositories/selected', requireUser, createSelectedRepositoriesHandler(dependencies.installationDependencies ?? {}));
+
+  const installationDependencies = dependencies.installationDependencies ?? {};
+  router.use('/installations', createGitHubInstallationRouter({
+    ...installationDependencies,
+    requireUser: installationDependencies.requireUser ?? requireUser,
   }));
 
   return router;

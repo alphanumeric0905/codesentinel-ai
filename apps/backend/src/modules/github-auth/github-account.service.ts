@@ -69,7 +69,11 @@ export class GitHubAccountService {
   }
 
   async disconnect(userId: string): Promise<void> {
-    await this.db.account.deleteMany({ where: { userId, provider: GITHUB_PROVIDER } });
+    await this.db.$transaction(async (tx) => {
+      await tx.userRepository.deleteMany({ where: { userId } });
+      await tx.userGitHubInstallation.deleteMany({ where: { userId } });
+      await tx.account.deleteMany({ where: { userId, provider: GITHUB_PROVIDER } });
+    });
   }
 }
 

@@ -39,7 +39,7 @@ describe('GitHub OAuth state and PKCE', () => {
   });
 
   it('atomically consumes state and rejects missing, mismatched, invalid and replayed state', async () => {
-    const record = JSON.stringify({ userId: principal.userId, sessionId: principal.sessionId, codeVerifier: 'v'.repeat(43) });
+    const record = JSON.stringify({ userId: principal.userId, sessionId: principal.sessionId, codeVerifier: 'v'.repeat(43), purpose: 'account-link' });
     const redis = { set: vi.fn().mockResolvedValue('OK'), eval: vi.fn().mockResolvedValueOnce(record).mockResolvedValueOnce('').mockResolvedValueOnce('MISMATCH').mockResolvedValueOnce('INVALID') };
     const store = new GitHubOAuthStateStore(redis);
     expect(await store.consume('one-time-state', principal.userId, principal.sessionId)).toBe('v'.repeat(43));
@@ -133,17 +133,27 @@ describe('GitHub Account linking ownership', () => {
   });
 
   it('returns only safe connection data and disconnects only the requesting user', async () => {
-    const db = { account: { findFirst: vi.fn().mockResolvedValue({ providerAccountId: '123456' }), deleteMany: vi.fn().mockResolvedValue({ count: 1 }) } } as unknown as PrismaClient;
+    const tx = {
+      account: { findFirst: vi.fn().mockResolvedValue({ providerAccountId: '123456' }), deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+      userRepository: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
+      userGitHubInstallation: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
+    };
+    const db = {
+      account: { findFirst: vi.fn().mockResolvedValue({ providerAccountId: '123456' }) },
+      $transaction: vi.fn(async (callback: (value: typeof tx) => Promise<void>) => callback(tx)),
+    } as unknown as PrismaClient;
     const service = new GitHubAccountService(db);
     expect(await service.getConnection(principal.userId)).toEqual({ connected: true, githubAccountId: '123456' });
     await service.disconnect(principal.userId);
-    expect(db.account.deleteMany).toHaveBeenCalledWith({ where: { userId: principal.userId, provider: 'github' } });
+    expect(tx.userRepository.deleteMany).toHaveBeenCalledWith({ where: { userId: principal.userId } });
+    expect(tx.userGitHubInstallation.deleteMany).toHaveBeenCalledWith({ where: { userId: principal.userId } });
+    expect(tx.account.deleteMany).toHaveBeenCalledWith({ where: { userId: principal.userId, provider: 'github' } });
   });
 });
 
 describe('GitHub account linking routes', () => {
   const states = { create: vi.fn().mockResolvedValue({ state: 's'.repeat(43), codeVerifier: 'v'.repeat(43), codeChallenge: 'c'.repeat(43) }), consume: vi.fn().mockResolvedValue('v'.repeat(43)) };
-  const github = { exchangeCode: vi.fn().mockResolvedValue('temporary-token'), getAuthenticatedUser: vi.fn().mockResolvedValue({ id: '123456', login: 'safe-login' }) };
+  const github = { exchangeCode: vi.fn().mockResolvedValue('temporary-token'), getAuthenticatedUser: vi.fn().mockResolvedValue({ id: '123456', login: 'safe-login' }), listUserInstallations: vi.fn().mockResolvedValue([]) };
   const accounts = { link: vi.fn().mockResolvedValue(undefined), getConnection: vi.fn().mockResolvedValue({ connected: false, githubAccountId: null }), disconnect: vi.fn().mockResolvedValue(undefined) };
   const dependencies = { configuration, states, github, accounts };
 

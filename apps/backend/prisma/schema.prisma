@@ -38,6 +38,8 @@ model User {
   accounts  Account[]
   reviews   Review[]
   authTokens UserAuthToken[]
+  githubInstallations UserGitHubInstallation[]
+  selectedRepositories UserRepository[]
   createdAt DateTime   @default(now())
   updatedAt DateTime   @updatedAt
 
@@ -82,11 +84,77 @@ model Repository {
   fullName      String   @unique @db.VarChar(511)
   defaultBranch String   @default("main") @db.VarChar(255)
   reviews       Review[]
+  // M3.2 installation-scoped metadata lives in GitHubInstallationRepository.
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
   @@index([owner, name])
   @@index([createdAt])
+}
+
+model GitHubInstallation {
+  id                    String   @id @default(uuid()) @db.Uuid
+  githubInstallationId  BigInt   @unique
+  githubAccountId       BigInt
+  accountLogin          String   @db.VarChar(255)
+  accountType           String   @db.VarChar(32)
+  repositorySelection   String   @db.VarChar(16)
+  suspendedAt           DateTime?
+  verifiedAt            DateTime @default(now())
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+  userAssociations      UserGitHubInstallation[]
+  repositories          GitHubInstallationRepository[]
+
+  @@index([githubAccountId])
+}
+
+model UserGitHubInstallation {
+  userId         String   @db.Uuid
+  installationId String   @db.Uuid
+  createdAt      DateTime @default(now())
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  installation   GitHubInstallation @relation(fields: [installationId], references: [id], onDelete: Cascade)
+  selections     UserRepository[]
+
+  @@id([userId, installationId])
+  // M3.2 deliberately enforces one CodeSentinel owner per installation; explicit sharing is future scope.
+  @@unique([installationId])
+  @@index([userId])
+}
+
+model GitHubInstallationRepository {
+  installationId     String   @db.Uuid
+  githubRepositoryId BigInt
+  ownerLogin          String   @db.VarChar(255)
+  name                String   @db.VarChar(255)
+  fullName            String   @db.VarChar(511)
+  isPrivate           Boolean
+  htmlUrl             String   @db.VarChar(2048)
+  defaultBranch       String?  @db.VarChar(255)
+  archived            Boolean  @default(false)
+  accessible          Boolean  @default(true)
+  lastSeenAt          DateTime @default(now())
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+  installation        GitHubInstallation @relation(fields: [installationId], references: [id], onDelete: Cascade)
+  selectedBy          UserRepository[]
+
+  @@id([installationId, githubRepositoryId])
+  @@index([githubRepositoryId, accessible])
+}
+
+model UserRepository {
+  userId             String   @db.Uuid
+  installationId     String   @db.Uuid
+  githubRepositoryId BigInt
+  selectedAt         DateTime @default(now())
+  user                User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userInstallation   UserGitHubInstallation @relation(fields: [userId, installationId], references: [userId, installationId], onDelete: Cascade)
+  installationRepository GitHubInstallationRepository @relation(fields: [installationId, githubRepositoryId], references: [installationId, githubRepositoryId], onDelete: Cascade)
+
+  @@id([userId, installationId, githubRepositoryId])
+  @@index([userId, selectedAt])
 }
 
 model Review {

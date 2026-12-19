@@ -9,6 +9,8 @@ const oauthStateRecordSchema = z.object({
   userId: z.string().uuid(),
   sessionId: z.string().min(1).max(256),
   codeVerifier: z.string().min(43).max(128),
+  purpose: z.enum(['account-link', 'installation-setup', 'installation-authorization']),
+  installationId: z.string().regex(/^[1-9]\d{0,18}$/).optional(),
 });
 
 const consumeStateScript = `
@@ -19,7 +21,7 @@ if not ok then
   redis.call('DEL', KEYS[1])
   return 'INVALID'
 end
-if record.userId ~= ARGV[1] or record.sessionId ~= ARGV[2] then
+if record.userId ~= ARGV[1] or record.sessionId ~= ARGV[2] or record.purpose ~= ARGV[3] then
   return 'MISMATCH'
 end
 redis.call('DEL', KEYS[1])
@@ -28,13 +30,23 @@ return value
 
 export interface OAuthStateRedis {
   set(key: string, value: string, expiryMode: 'EX', seconds: number, condition: 'NX'): Promise<'OK' | null>;
-  eval(script: string, numberOfKeys: number, key: string, userId: string, sessionId: string): Promise<unknown>;
+  eval(script: string, numberOfKeys: number, key: string, userId: string, sessionId: string, purpose: string): Promise<unknown>;
 }
+
+export type GitHubOAuthStatePurpose = 'account-link' | 'installation-setup' | 'installation-authorization';
 
 export interface GitHubOAuthState {
   state: string;
   codeVerifier: string;
   codeChallenge: string;
+}
+
+export interface GitHubOAuthStateRecord {
+  userId: string;
+  sessionId: string;
+  codeVerifier: string;
+  purpose: GitHubOAuthStatePurpose;
+  installationId?: string | undefined;
 }
 
 export class OAuthStateError extends Error {
@@ -54,8 +66,25 @@ export class GitHubOAuthStateStore {
   constructor(private readonly client: OAuthStateRedis = redis) {}
 
   async create(userId: string, sessionId: string): Promise<GitHubOAuthState> {
+    return this.createForPurpose(userId, sessionId, 'account-link');
+  }
+
+  async createInstallationSetup(userId: string, sessionId: string): Promise<GitHubOAuthState> {
+    return this.createForPurpose(userId, sessionId, 'installation-setup');
+  }
+
+  async createInstallationAuthorization(userId: string, sessionId: string, installationId: string): Promise<GitHubOAuthState> {
+    return this.createForPurpose(userId, sessionId, 'installation-authorization', installationId);
+  }
+
+  private async createForPurpose(
+    userId: string,
+    sessionId: string,
+    purpose: GitHubOAuthStatePurpose,
+    installationId?: string,
+  ): Promise<GitHubOAuthState> {
     const { codeVerifier, codeChallenge } = createPkcePair();
-    const record = JSON.stringify({ userId, sessionId, codeVerifier });
+    const record = JSON.stringify({ userId, sessionId, codeVerifier, purpose, ...(installationId ? { installationId } : {}) });
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const state = randomBytes(32).toString('base64url');
       try {
@@ -75,9 +104,27 @@ export class GitHubOAuthStateStore {
   }
 
   async consume(state: string, userId: string, sessionId: string): Promise<string> {
+    const record = await this.consumeRecord(state, userId, sessionId, 'account-link');
+    return record.codeVerifier;
+  }
+
+  async consumeInstallationSetup(state: string, userId: string, sessionId: string): Promise<GitHubOAuthStateRecord> {
+    return this.consumeRecord(state, userId, sessionId, 'installation-setup');
+  }
+
+  async consumeInstallationAuthorization(state: string, userId: string, sessionId: string): Promise<GitHubOAuthStateRecord> {
+    return this.consumeRecord(state, userId, sessionId, 'installation-authorization');
+  }
+
+  private async consumeRecord(
+    state: string,
+    userId: string,
+    sessionId: string,
+    purpose: GitHubOAuthStatePurpose,
+  ): Promise<GitHubOAuthStateRecord> {
     let result: unknown;
     try {
-      result = await this.client.eval(consumeStateScript, 1, `${STATE_PREFIX}${state}`, userId, sessionId);
+      result = await this.client.eval(consumeStateScript, 1, `${STATE_PREFIX}${state}`, userId, sessionId, purpose);
     } catch {
       throw new OAuthStateError('storage');
     }
@@ -92,7 +139,9 @@ export class GitHubOAuthStateStore {
     }
     const record = oauthStateRecordSchema.safeParse(parsed);
     if (!record.success) throw new OAuthStateError('invalid');
-    return record.data.codeVerifier;
+    if (record.data.purpose !== purpose) throw new OAuthStateError('mismatch');
+    if (purpose === 'installation-authorization' && !record.data.installationId) throw new OAuthStateError('invalid');
+    return record.data;
   }
 }
 

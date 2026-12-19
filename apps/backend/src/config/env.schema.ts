@@ -1,4 +1,5 @@
 import { isIP } from 'node:net';
+import { createPrivateKey } from 'node:crypto';
 import { z } from 'zod';
 
 const hostnamePattern = /^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*\.?$/;
@@ -53,6 +54,39 @@ const githubCallbackUrlSchema = z.preprocess(
     }
   }, 'GITHUB_APP_CALLBACK_URL must be HTTPS (or localhost HTTP) and use /api/v1/github/callback').optional(),
 );
+function githubEndpointUrl(path: string, name: string) {
+  return z.preprocess(
+    (value) => typeof value === 'string' && value.trim() === '' ? undefined : value,
+    z.string().trim().url().refine((value) => {
+      try {
+        const url = new URL(value);
+        const localHttp = url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+        return (url.protocol === 'https:' || localHttp)
+          && url.pathname === path
+          && !url.search
+          && !url.hash
+          && !url.username
+          && !url.password;
+      } catch {
+        return false;
+      }
+    }, `${name} must be HTTPS (or localhost HTTP) and use ${path}`).optional(),
+  );
+}
+const githubAppIdSchema = z.preprocess(
+  (value) => typeof value === 'string' && value.trim() === '' ? undefined : value,
+  z.string().trim().regex(/^[1-9]\d{0,18}$/).refine((value) => BigInt(value) <= 9_223_372_036_854_775_807n).optional(),
+);
+const githubPrivateKeySchema = z.preprocess(
+  (value) => typeof value === 'string' && value.trim() === '' ? undefined : value,
+  z.string().trim().min(1).refine((value) => {
+    try {
+      return createPrivateKey(value.replace(/\\n/g, '\n')).asymmetricKeyType === 'rsa';
+    } catch {
+      return false;
+    }
+  }, 'GITHUB_APP_PRIVATE_KEY must be a valid RSA PEM private key').optional(),
+);
 
 const environmentSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -83,6 +117,14 @@ const environmentSchema = z.object({
   GITHUB_APP_CLIENT_ID: optionalGithubSetting,
   GITHUB_APP_CLIENT_SECRET: optionalGithubSetting,
   GITHUB_APP_CALLBACK_URL: githubCallbackUrlSchema,
+  GITHUB_APP_SLUG: z.preprocess(
+    (value) => typeof value === 'string' && value.trim() === '' ? undefined : value,
+    z.string().trim().regex(/^[A-Za-z0-9-]{1,100}$/).optional(),
+  ),
+  GITHUB_APP_ID: githubAppIdSchema,
+  GITHUB_APP_PRIVATE_KEY: githubPrivateKeySchema,
+  GITHUB_APP_INSTALL_SETUP_URL: githubEndpointUrl('/api/v1/github/installations/setup', 'GITHUB_APP_INSTALL_SETUP_URL'),
+  GITHUB_APP_INSTALL_AUTH_CALLBACK_URL: githubEndpointUrl('/api/v1/github/installations/authorization/callback', 'GITHUB_APP_INSTALL_AUTH_CALLBACK_URL'),
   AUTH_REGISTER_IP_LIMIT: z.coerce.number().int().min(1).max(1000).default(10),
   AUTH_REGISTER_ACCOUNT_LIMIT: z.coerce.number().int().min(1).max(1000).default(3),
   AUTH_LOGIN_IP_LIMIT: z.coerce.number().int().min(1).max(1000).default(30),
@@ -103,6 +145,16 @@ const environmentSchema = z.object({
     .filter((setting) => setting !== undefined).length;
   if (githubSettingCount !== 0 && githubSettingCount !== 3) {
     context.addIssue({ code: 'custom', path: ['GITHUB_APP_CLIENT_ID'], message: 'GitHub App configuration must set GITHUB_APP_CLIENT_ID, GITHUB_APP_CLIENT_SECRET, and GITHUB_APP_CALLBACK_URL together' });
+  }
+  const githubInstallationSettingCount = [
+    value.GITHUB_APP_SLUG,
+    value.GITHUB_APP_ID,
+    value.GITHUB_APP_PRIVATE_KEY,
+    value.GITHUB_APP_INSTALL_SETUP_URL,
+    value.GITHUB_APP_INSTALL_AUTH_CALLBACK_URL,
+  ].filter((setting) => setting !== undefined).length;
+  if (githubInstallationSettingCount !== 0 && githubInstallationSettingCount !== 5) {
+    context.addIssue({ code: 'custom', path: ['GITHUB_APP_SLUG'], message: 'GitHub App installation configuration must set GITHUB_APP_SLUG, GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, GITHUB_APP_INSTALL_SETUP_URL, and GITHUB_APP_INSTALL_AUTH_CALLBACK_URL together' });
   }
 });
 

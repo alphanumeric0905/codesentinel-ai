@@ -1,6 +1,6 @@
 # CodeSentinel AI Backend
 
-The backend is a single TypeScript and Express API. It provides email/password authentication, email verification and recovery, Redis-backed sessions, GitHub account linking, validated configuration, structured request logging, security middleware, PostgreSQL access through Prisma's PostgreSQL driver adapter, authenticated Redis connectivity, and dependency health endpoints. AI review workflows remain out of scope.
+The backend is a single TypeScript and Express API. It provides email/password authentication, email verification and recovery, Redis-backed sessions, GitHub account linking, GitHub App installation verification and repository selection, validated configuration, structured request logging, security middleware, PostgreSQL access through Prisma's PostgreSQL driver adapter, authenticated Redis connectivity, and dependency health endpoints. AI review workflows remain out of scope.
 
 ## Setup
 
@@ -54,6 +54,7 @@ The local `.env` file is ignored by Git. Never commit database URLs or Redis cre
 | `SMTP_USER`, `SMTP_PASSWORD` | No | SMTP credentials; keep empty only for a local unauthenticated mail catcher. |
 | `MAIL_FROM` | No | Sender name/address for authentication email. |
 | `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_CALLBACK_URL` | No | Configure all three together to enable GitHub App account linking. The callback must use `/api/v1/github/callback`; localhost HTTP or HTTPS is accepted. |
+| `GITHUB_APP_SLUG`, `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_INSTALL_SETUP_URL`, `GITHUB_APP_INSTALL_AUTH_CALLBACK_URL` | No | Configure all five together for installation verification and repository selection. Private key accepts PEM content or PEM with escaped `\\n`; callback and Setup URLs must use the documented M3.2 paths. |
 | `AUTH_*_IP_LIMIT`, `AUTH_*_ACCOUNT_LIMIT` | No | Separate per-minute IP and account/token limits for registration, login, email verification/resend, and password recovery. Defaults are listed in `.env.example`. |
 
 `src/config/env.schema.ts` contains pure Zod parsing; `src/config/env.ts` loads the local environment and validates it at application startup. Unit tests can exercise parsing without importing startup configuration or requiring a local `.env`. Configuration errors list variable names and validation messages, not submitted values.
@@ -129,7 +130,61 @@ Sign in to CodeSentinel, obtain a CSRF token from `/api/v1/auth/csrf`, and POST 
 
 Account links use GitHub's stable numeric user ID. Reconnection to the same CodeSentinel user is idempotent; a GitHub account linked elsewhere or a second GitHub identity for the same CodeSentinel user returns a safe conflict. A SQL-only partial unique index enforces one GitHub account per user; its additive migration is `prisma/migrations/20261218100000_m31_github_account_per_user` and is not applied automatically.
 
-M3.1 is limited to account linking and disconnect. It has no frontend, installation management, repository access, webhooks, or durable GitHub token storage. In M3.2, installation completion must independently verify the installing GitHub user before associating an installation; an installation ID or App JWT alone is not proof of which GitHub user initiated the install. Any user token used for that verification must be discarded.
+M3.1 implements account linking and disconnect only. M3.2 adds installation management and repository selection. The linked GitHub identity is verified as having explicit access to the GitHub App installation. This does not establish who originally created or installed it; any user token used for verification is discarded.
+
+## GitHub App installation and repository selection (M3.2)
+
+M3.2 requires the three M3.1 OAuth variables plus all five M3.2 variables. Leaving the whole M3.2 group blank keeps the backend startable and returns `503` from M3.2 endpoints; partial M3.2 configuration fails startup. The private key is parsed as an RSA PEM key but is never included in validation messages or logs. The local example values are blank; set secrets only in the ignored backend `.env` or deployment secret storage.
+
+### GitHub App registration
+
+Configure these distinct URLs in the GitHub App registration:
+
+| Setting | Local URL | Purpose |
+| --- | --- | --- |
+| Callback URL for M3.1 account linking | `http://localhost:3001/api/v1/github/callback` | Existing account-link authorization callback. |
+| Setup URL | `http://localhost:3001/api/v1/github/installations/setup` | GitHub returns here after a user or organization installs or requests the App. |
+| Additional user authorization callback URL | `http://localhost:3001/api/v1/github/installations/authorization/callback` | Separate OAuth callback used to verify that the linked GitHub identity has explicit access to the installation. |
+
+The Setup URL is distinct from both OAuth callback URLs. GitHub supports multiple user authorization callback URLs and the flow supplies the selected `redirect_uri`; users return to the Setup URL after installing the App. See [GitHub App registration](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app) and [user authorization callback URLs](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/about-the-user-authorization-callback-url).
+
+Set **Request user authorization (OAuth) during installation** to disabled; enabling it prevents use of the separate Setup URL flow. Set **Redirect on update** to disabled. Request only these repository permissions:
+
+- **Metadata: Read-only** (required for repository metadata).
+- **Pull requests: Read-only** (for planned M4 review metadata).
+- All other permissions: **No access**. Do not grant Contents or write permissions.
+
+Set the App slug and numeric App ID from the GitHub App page. Put its RSA private key in `GITHUB_APP_PRIVATE_KEY`. The App uses RS256 JWTs and mints short-lived installation tokens when needed; both stay in memory only. No offline access or refresh token is requested or stored. M3.2 has no token cache.
+
+Example local values (keep real secrets out of source control):
+
+```dotenv
+GITHUB_APP_SLUG=codesentinel-ai
+GITHUB_APP_ID=123456
+GITHUB_APP_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\\n...\\n-----END RSA PRIVATE KEY-----"
+GITHUB_APP_INSTALL_SETUP_URL=http://localhost:3001/api/v1/github/installations/setup
+GITHUB_APP_INSTALL_AUTH_CALLBACK_URL=http://localhost:3001/api/v1/github/installations/authorization/callback
+```
+
+### Installation flow and APIs
+
+First link the GitHub identity through M3.1, then use the authenticated browser session and CSRF token:
+
+| Method and path | Behavior |
+| --- | --- |
+| `POST /api/v1/github/installations/start` | Requires a linked GitHub account and CSRF token. Redirects to the GitHub App installation page with ten-minute, session-bound, single-use state. |
+| `GET /api/v1/github/installations/setup` | Validates Setup URL state. `setup_action=request` returns `202 pending_approval` without storing an installation. For `install`, starts the separate GitHub user authorization flow with PKCE. |
+| `GET /api/v1/github/installations/authorization/callback` | Verifies state, linked GitHub identity, installation ID, and configured App ID server-side, then associates the verified installation and syncs repositories. |
+| `GET /api/v1/github/installations` | Lists installations explicitly associated with the signed-in CodeSentinel user. |
+| `GET /api/v1/github/installations/{installationId}/repositories` | Revalidates the installation and refreshes its accessible repository metadata. |
+| `PUT /api/v1/github/installations/{installationId}/repositories/selection` | Replaces that user's local selection. Body: `{ "repositoryIds": ["123456789"] }`; IDs must be decimal strings currently accessible through the installation. An empty list clears the selection. |
+| `GET /api/v1/github/repositories/selected` | Revalidates each selected installation and synchronizes its repository list before returning currently accessible selections. Returns `503` if access cannot be verified due to a transient provider failure. |
+
+For organization approval requests, GitHub may return `setup_action=request`; approval is not treated as a completed install. The user must restart installation after an organization owner approves it. The temporary user token is used only for `/user` identity and `/user/installations` verification during that callback. Later repository access uses an App JWT to mint an installation token. The query `installation_id` alone is never trusted.
+
+GitHub installation, account, and repository IDs are stored as PostgreSQL `BIGINT` values and returned as decimal strings. Repository membership is synchronized per installation. Repositories omitted from later successful responses are marked inaccessible rather than deleted, preserving their identity and selections. A rename or ownership transfer updates installation-scoped metadata by immutable numeric repository ID. Confirmed suspended or unavailable installations are excluded from selected-repository responses; a transient verification failure returns `503` without marking repositories inaccessible. Selections remain stored and can become visible again after a later successful synchronization restores access.
+
+The additive migration is `prisma/migrations/20261218180000_m32_github_app_installations`; it creates installation ownership, installation-scoped repository metadata, and per-user selections. It is not applied automatically. M3.2 enforces one CodeSentinel owner per installation; organization sharing between CodeSentinel users is not implemented. Other limitations: GitHub.com only; no frontend, webhooks, background jobs, automatic scans, GitHub writes, repository cloning, or PR retrieval. Installation access is revalidated when selected repositories are requested; there is no webhook-driven revocation sync between requests.
 
 ## Architecture
 
