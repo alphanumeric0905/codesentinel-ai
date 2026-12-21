@@ -58,6 +58,7 @@ vi.mock('../src/modules/auth/session', () => {
     SESSION_COOKIE_NAME: 'cs_session',
     SESSION_IDLE_MS: 30 * 60 * 1000,
     SESSION_ABSOLUTE_MS: 12 * 60 * 60 * 1000,
+    sessionCookieOptions: () => ({ httpOnly: true, secure: false, sameSite: 'lax', path: '/', maxAge: 30 * 60 * 1000 }),
     isSessionExpired: (session: { createdAt?: number }) => session.createdAt === undefined,
   };
 });

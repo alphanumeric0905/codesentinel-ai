@@ -19,6 +19,18 @@ declare module 'express-session' {
 export const SESSION_IDLE_MS = 30 * 60 * 1000;
 export const SESSION_ABSOLUTE_MS = 12 * 60 * 60 * 1000;
 export const SESSION_COOKIE_NAME = env.NODE_ENV === 'production' ? '__Host-cs_session' : 'cs_session';
+
+export function sessionCookieOptions(environment: 'development' | 'test' | 'production' = env.NODE_ENV) {
+  const production = environment === 'production';
+  return {
+    httpOnly: true,
+    secure: production,
+    sameSite: production ? 'none' as const : 'lax' as const,
+    path: '/',
+    maxAge: SESSION_IDLE_MS,
+  };
+}
+
 export const sessionMiddleware = session({
   name: SESSION_COOKIE_NAME,
   store: new RedisStore({ client: redis, prefix: 'codesentinel:sess:', ttl: SESSION_IDLE_MS / 1000 }),
@@ -26,13 +38,7 @@ export const sessionMiddleware = session({
   resave: false,
   saveUninitialized: false,
   rolling: true,
-  cookie: {
-    httpOnly: true,
-    secure: env.NODE_ENV === 'production',
-    sameSite: 'lax',
-    path: '/',
-    maxAge: SESSION_IDLE_MS,
-  },
+  cookie: sessionCookieOptions(),
 });
 
 export function isSessionExpired(sessionData: Partial<session.SessionData>, now = Date.now()): boolean {

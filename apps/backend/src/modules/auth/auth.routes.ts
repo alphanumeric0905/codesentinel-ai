@@ -13,7 +13,7 @@ import { authRateLimit, type AuthRateLimitPolicy } from './rate-limit';
 import { scheduleAuthEmailDelivery, type AuthEmailDeliveryContext } from './email-delivery';
 import { runAuthBackgroundStage, scheduleAuthBackgroundTask, type AuthBackgroundScheduler, type AuthBackgroundTask } from './background-task';
 import { newCsrfToken } from './csrf';
-import { isSessionExpired, requireAuthenticatedUser, SESSION_COOKIE_NAME } from './session';
+import { isSessionExpired, requireAuthenticatedUser, SESSION_COOKIE_NAME, sessionCookieOptions } from './session';
 
 type AuthMethods = Pick<AuthService, 'hashPassword' | 'registerHashed' | 'verifyEmail' | 'resendVerification' | 'login' | 'forgotPassword' | 'resetPassword'>;
 type AuthenticationEmailTask = (deliver: () => Promise<void>, token: string, purpose: UserAuthTokenPurpose, context?: AuthEmailDeliveryContext) => Promise<void>;
@@ -139,7 +139,7 @@ export function createAuthRouter(overrides: Partial<AuthRouterDependencies> = {}
   router.post('/logout', asyncHandler(async (request, response, next) => {
     request.session.destroy((error) => {
       if (error) return next(error);
-      response.clearCookie(SESSION_COOKIE_NAME, { path: '/', httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'lax' });
+      response.clearCookie(SESSION_COOKIE_NAME, sessionCookieOptions());
       response.status(204).end();
     });
   }));
