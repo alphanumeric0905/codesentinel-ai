@@ -14,7 +14,7 @@ export type PullRequest = {
 };
 export type Finding = {
   id: string; severity: string; category: string; title: string; description: string; filePath: string;
-  startLine: number; endLine: number; suggestedChange: string | null; evidence: string | null; confidence: number | null;
+  startLine: number; endLine: number; suggestedChange: string | null; evidence: string | null; confidence: 'high' | 'medium' | number | null;
 };
 export type Review = {
   id: string; requestedByUserId: string; githubRepositoryId: string | null; pullRequestNumber: number;

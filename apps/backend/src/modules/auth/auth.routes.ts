@@ -8,15 +8,15 @@ import { HttpError } from '../../middleware/error-handler';
 import { asyncHandler } from '../../utils/async-handler';
 import { normalizedEmailSchema } from '../users/email';
 import { AuthService, genericAuthResponse, passwordPolicy } from './auth.service';
-import { createSmtpEmailDelivery, type AuthEmailDelivery } from './email.service';
+import { createAuthEmailDelivery, type AuthEmailDelivery } from './email.service';
 import { authRateLimit, type AuthRateLimitPolicy } from './rate-limit';
-import { scheduleAuthEmailDelivery } from './email-delivery';
-import { scheduleAuthBackgroundTask, type AuthBackgroundScheduler, type AuthBackgroundTask } from './background-task';
+import { scheduleAuthEmailDelivery, type AuthEmailDeliveryContext } from './email-delivery';
+import { runAuthBackgroundStage, scheduleAuthBackgroundTask, type AuthBackgroundScheduler, type AuthBackgroundTask } from './background-task';
 import { newCsrfToken } from './csrf';
 import { isSessionExpired, requireAuthenticatedUser, SESSION_COOKIE_NAME } from './session';
 
 type AuthMethods = Pick<AuthService, 'hashPassword' | 'registerHashed' | 'verifyEmail' | 'resendVerification' | 'login' | 'forgotPassword' | 'resetPassword'>;
-type AuthenticationEmailTask = (deliver: () => Promise<void>, token: string, purpose: UserAuthTokenPurpose) => Promise<void>;
+type AuthenticationEmailTask = (deliver: () => Promise<void>, token: string, purpose: UserAuthTokenPurpose, context?: AuthEmailDeliveryContext) => Promise<void>;
 
 export interface AuthRouterDependencies {
   auth: AuthMethods;
@@ -28,9 +28,9 @@ export interface AuthRouterDependencies {
 
 const defaultDependencies: AuthRouterDependencies = {
   auth: new AuthService(prisma),
-  mail: createSmtpEmailDelivery(),
+  mail: createAuthEmailDelivery(),
   rateLimit: authRateLimit,
-  scheduleEmail: (deliver, token, purpose) => scheduleAuthEmailDelivery(deliver, token, purpose, prisma.userAuthToken, logger),
+  scheduleEmail: (deliver, token, purpose, context) => scheduleAuthEmailDelivery(deliver, token, purpose, prisma.userAuthToken, logger, context),
   scheduleTask: scheduleAuthBackgroundTask,
 };
 const credentialsSchema = z.object({ email: z.string().max(320), password: z.string().refine(passwordPolicy, 'Password must be at least 12 characters and at most 128 UTF-8 bytes') });
@@ -48,27 +48,31 @@ function temporarilyUnavailable(response: Response) {
 
 function registrationTask(auth: AuthMethods, mail: AuthEmailDelivery, scheduleEmail: AuthenticationEmailTask, email: string, passwordHash: string): AuthBackgroundTask {
   return async () => {
-    const result = await auth.registerHashed(email, passwordHash);
+    const result = await runAuthBackgroundStage('registration', 'registration_persistence', () => auth.registerHashed(email, passwordHash));
+    if (!result.email && !result.verificationToken) {
+      logger.info({ operation: 'registration', failureStage: 'duplicate_account', errorClass: 'PrismaClientKnownRequestError', errorCode: 'P2002' }, 'Duplicate registration ignored');
+      return;
+    }
     if (result.email && result.verificationToken) {
-      await scheduleEmail(() => mail.sendVerification(result.email!, result.verificationToken!), result.verificationToken, UserAuthTokenPurpose.EMAIL_VERIFICATION);
+      await scheduleEmail(() => mail.sendVerification(result.email!, result.verificationToken!), result.verificationToken, UserAuthTokenPurpose.EMAIL_VERIFICATION, { operation: 'registration' });
     }
   };
 }
 
 function resendVerificationTask(auth: AuthMethods, mail: AuthEmailDelivery, scheduleEmail: AuthenticationEmailTask, email: string): AuthBackgroundTask {
   return async () => {
-    const result = await auth.resendVerification(email);
+    const result = await runAuthBackgroundStage('verification_resend', 'verification_resend_persistence', () => auth.resendVerification(email));
     if (result.email && result.token) {
-      await scheduleEmail(() => mail.sendVerification(result.email!, result.token!), result.token, UserAuthTokenPurpose.EMAIL_VERIFICATION);
+      await scheduleEmail(() => mail.sendVerification(result.email!, result.token!), result.token, UserAuthTokenPurpose.EMAIL_VERIFICATION, { operation: 'verification_resend' });
     }
   };
 }
 
 function forgotPasswordTask(auth: AuthMethods, mail: AuthEmailDelivery, scheduleEmail: AuthenticationEmailTask, email: string): AuthBackgroundTask {
   return async () => {
-    const result = await auth.forgotPassword(email);
+    const result = await runAuthBackgroundStage('password_recovery', 'password_reset_persistence', () => auth.forgotPassword(email));
     if (result.email && result.token) {
-      await scheduleEmail(() => mail.sendPasswordReset(result.email!, result.token!), result.token, UserAuthTokenPurpose.PASSWORD_RESET);
+      await scheduleEmail(() => mail.sendPasswordReset(result.email!, result.token!), result.token, UserAuthTokenPurpose.PASSWORD_RESET, { operation: 'password_recovery' });
     }
   };
 }

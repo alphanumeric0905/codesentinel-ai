@@ -7,6 +7,7 @@ import {
   Shield, ShieldCheck, Sparkles,
 } from 'lucide-react';
 import { api, ApiError, authApi, type Finding, type Installation, type PullRequest, type Repository, type Review } from './api';
+import { formatConfidence } from './confidence';
 import { useAuth } from './auth';
 
 type Notice = { kind: 'success' | 'error' | 'info'; text: string };
@@ -49,11 +50,11 @@ function AuthShell({ children, title, detail, icon: Icon }: { children: ReactNod
 }
 function AuthForm({ mode }: { mode: 'login' | 'register' }) {
   const { login } = useAuth(); const navigate = useNavigate(); const loc = useLocation(); const { notice, setNotice } = useNotice();
-  const [email, setEmail] = useState(''); const [password, setPassword] = useState(''); const [show, setShow] = useState(false); const [busy, setBusy] = useState(false);
+  const [email, setEmail] = useState(''); const [password, setPassword] = useState(''); const [show, setShow] = useState(false); const [busy, setBusy] = useState(false); const [loginNeedsVerification, setLoginNeedsVerification] = useState(false);
   async function submit(e: FormEvent) { e.preventDefault(); if (password.length < 12) return notify(setNotice, 'error', 'Use a password with at least 12 characters.'); setBusy(true);
-    try { if (mode === 'register') { const result = await authApi.register(email, password); navigate('/verify-email?sent=1', { state: { message: result.message, email } }); }
+    try { if (mode === 'register') { await authApi.register(email, password); navigate('/verify-email?sent=1', { state: { email } }); }
       else { await login(email, password); navigate((loc.state as { from?: string } | null)?.from || '/app'); } }
-    catch (error) { notify(setNotice, 'error', message(error)); } finally { setBusy(false); }
+    catch (error) { notify(setNotice, 'error', message(error)); if (mode === 'login') setLoginNeedsVerification(true); } finally { setBusy(false); }
   }
   return <AuthShell icon={mode === 'login' ? Shield : Plus} title={mode === 'login' ? 'Welcome back' : 'Create your account'} detail={mode === 'login' ? 'Sign in to continue to your workspace.' : 'Start reviewing pull requests with confidence.'}>
     {notice && <div className={`notice ${notice.kind}`}>{notice.text}</div>}
@@ -61,18 +62,32 @@ function AuthForm({ mode }: { mode: 'login' | 'register' }) {
       <Field label="Password" hint={mode === 'register' ? 'At least 12 characters.' : undefined}><div className="password-field"><input autoComplete={mode === 'login' ? 'current-password' : 'new-password'} type={show ? 'text' : 'password'} required minLength={12} value={password} onChange={e => setPassword(e.target.value)} /><button type="button" aria-label={show ? 'Hide password' : 'Show password'} onClick={() => setShow(!show)}>{show ? <EyeOff /> : <Eye />}</button></div></Field>
       <Button className="primary full" disabled={busy}>{busy ? <><LoaderCircle className="spin" /> Please wait…</> : mode === 'login' ? 'Sign in' : 'Create account'} <ArrowRight size={17} /></Button>
     </form>
+    {mode === 'login' && loginNeedsVerification && <p className="auth-links">If your email still needs verification, <Link to="/resend-verification" state={{ email }}>request another link</Link>.</p>}
     <div className="auth-links">{mode === 'login' ? <><Link to="/forgot-password">Forgot password?</Link><span>New here? <Link to="/register">Create account</Link></span></> : <span>Already have an account? <Link to="/login">Sign in</Link></span>}</div>
   </AuthShell>;
 }
+function ResendVerificationForm({ initialEmail = '' }: { initialEmail?: string }) {
+  const [email, setEmail] = useState(initialEmail); const [busy, setBusy] = useState(false); const [done, setDone] = useState(false); const [error, setError] = useState(''); const [cooldown, setCooldown] = useState(0);
+  useEffect(() => { if (cooldown <= 0) return; const timer = window.setTimeout(() => setCooldown(value => Math.max(0, value - 1)), 1000); return () => window.clearTimeout(timer); }, [cooldown]);
+  async function submit(e: FormEvent) { e.preventDefault(); if (busy || cooldown > 0) return; setBusy(true); setError(''); setDone(false); try { const result = await authApi.resend(email); setDone(true); setError(result.message); setCooldown(60); } catch (e) { setError(e instanceof ApiError && e.status === 429 ? 'Please wait before requesting another verification email.' : message(e)); if (e instanceof ApiError && e.status === 429) setCooldown(60); } finally { setBusy(false); } }
+  return <>
+    {error && <div className={`notice ${done ? 'success' : 'error'}`} role="status">{error}</div>}
+    <form onSubmit={submit} className="form-stack"><Field label="Email address"><input autoComplete="email" type="email" required maxLength={320} value={email} onChange={e => setEmail(e.target.value)} /></Field><Button className="primary full" disabled={busy || cooldown > 0}>{busy ? 'Sending…' : cooldown > 0 ? `Try again in ${cooldown}s` : done ? 'Send again' : 'Resend verification email'} <ArrowRight size={17} /></Button></form>
+  </>;
+}
 function EmailAction({ mode }: { mode: 'forgot' | 'resend' }) {
-  const [email, setEmail] = useState(''); const [busy, setBusy] = useState(false); const [done, setDone] = useState(false); const [error, setError] = useState('');
-  async function submit(e: FormEvent) { e.preventDefault(); setBusy(true); setError(''); try { const result = mode === 'forgot' ? await authApi.forgot(email) : await authApi.resend(email); setDone(true); setError(result.message); } catch (e) { setError(message(e)); } finally { setBusy(false); } }
-  return <AuthShell icon={KeyRound} title={mode === 'forgot' ? 'Reset your password' : 'Resend verification'} detail={mode === 'forgot' ? 'Enter your account email. If eligible, we’ll send a reset link.' : 'Enter your email to request a new verification link.'}>
-    {error && <div className={`notice ${done ? 'success' : 'error'}`}>{error}</div>}<form onSubmit={submit} className="form-stack"><Field label="Email address"><input autoComplete="email" type="email" required maxLength={320} value={email} onChange={e => setEmail(e.target.value)} /></Field><Button className="primary full" disabled={busy}>{busy ? 'Sending…' : done ? 'Send again' : 'Continue'} <ArrowRight size={17} /></Button></form><div className="auth-links"><Link to="/login">Back to sign in</Link></div>
-  </AuthShell>;
+  const location = useLocation(); const initialEmail = (location.state as { email?: unknown } | null)?.email;
+  const [email, setEmail] = useState(typeof initialEmail === 'string' ? initialEmail : ''); const [busy, setBusy] = useState(false); const [done, setDone] = useState(false); const [error, setError] = useState('');
+  async function submit(e: FormEvent) { e.preventDefault(); if (busy) return; setBusy(true); setError(''); setDone(false); try { const result = await authApi.forgot(email); setDone(true); setError(result.message); } catch (e) { setError(message(e)); } finally { setBusy(false); } }
+  return mode === 'resend'
+    ? <AuthShell icon={KeyRound} title="Resend verification" detail="If your account needs verification, we’ll send a new link."><ResendVerificationForm initialEmail={typeof initialEmail === 'string' ? initialEmail : ''} /><div className="auth-links"><Link to="/login">Back to sign in</Link></div></AuthShell>
+    : <AuthShell icon={KeyRound} title="Reset your password" detail="Enter your account email. If eligible, we’ll send a reset link.">
+      {error && <div className={`notice ${done ? 'success' : 'error'}`}>{error}</div>}<form onSubmit={submit} className="form-stack"><Field label="Email address"><input autoComplete="email" type="email" required maxLength={320} value={email} onChange={e => setEmail(e.target.value)} /></Field><Button className="primary full" disabled={busy}>{busy ? 'Sending…' : done ? 'Send again' : 'Continue'} <ArrowRight size={17} /></Button></form><div className="auth-links"><Link to="/login">Back to sign in</Link></div>
+    </AuthShell>;
 }
 function TokenPage({ mode }: { mode: 'verify-email' | 'reset-password' }) {
-  const [params] = useSearchParams(); const token = params.get('token'); const [password, setPassword] = useState(''); const [busy, setBusy] = useState(false); const [state, setState] = useState<{ kind: 'success' | 'error'; text: string } | null>(null); const nav = useNavigate();
+  const [params] = useSearchParams(); const location = useLocation(); const token = params.get('token'); const [password, setPassword] = useState(''); const [busy, setBusy] = useState(false); const [state, setState] = useState<{ kind: 'success' | 'error'; text: string } | null>(null); const nav = useNavigate();
+  const registrationEmail = (location.state as { email?: unknown } | null)?.email;
   useEffect(() => {
     if (mode !== 'verify-email' || !token) return;
     let active = true;
@@ -85,13 +100,16 @@ function TokenPage({ mode }: { mode: 'verify-email' | 'reset-password' }) {
     return () => { active = false; };
   }, [mode, token]);
   async function reset(e: FormEvent) { e.preventDefault(); if (!token) return; setBusy(true); try { const result = await authApi.reset(token, password); setState({ kind: 'success', text: result.message }); } catch (e) { setState({ kind: 'error', text: message(e) }); } finally { setBusy(false); } }
-  return <AuthShell icon={mode === 'verify-email' ? CheckCircle2 : KeyRound} title={mode === 'verify-email' ? 'Email verification' : 'Choose a new password'} detail={mode === 'verify-email' ? 'We’re confirming your email address.' : 'Set a new password to secure your account.'}>
+  return <AuthShell icon={mode === 'verify-email' ? CheckCircle2 : KeyRound} title={mode === 'verify-email' ? (params.has('sent') ? 'Check your email' : 'Email verification') : 'Choose a new password'} detail={mode === 'verify-email' ? (params.has('sent') ? 'If you just registered, check your inbox and spam folder for a verification link. If you may already have an account, try signing in or request a fresh verification link.' : 'We’re confirming your email address.') : 'Set a new password to secure your account.'}>
     {busy && <Loading label="Checking secure link…" />}{state && <div className={`notice ${state.kind}`}>{state.text}</div>}
-    {mode === 'verify-email' && !token && <div className="notice info">Open the verification link from your email. If it expired, request another below.</div>}
+    {mode === 'verify-email' && !token && !params.has('sent') && <div className="notice info">Open the verification link from your email. If it expired, request another below.</div>}
     {mode === 'reset-password' && !token && <div className="notice error">This reset link is missing or invalid. Request a new one.</div>}
     {mode === 'reset-password' && token && !state && <form className="form-stack" onSubmit={reset}><Field label="New password" hint="At least 12 characters."><input type="password" autoComplete="new-password" minLength={12} required value={password} onChange={e => setPassword(e.target.value)} /></Field><Button disabled={busy} className="primary full">Save password <ArrowRight size={17} /></Button></form>}
     {mode === 'verify-email' && state?.kind === 'success' && <Button className="primary full" onClick={() => nav('/login')}>Continue to sign in <ArrowRight size={17} /></Button>}
-    {mode === 'verify-email' && state?.kind === 'error' && <Link className="button secondary full" to="/resend-verification">Request another link</Link>}
+    {mode === 'verify-email' && params.has('sent') && <Button className="primary full" onClick={() => nav('/login')}>Sign in <ArrowRight size={17} /></Button>}
+    {mode === 'verify-email' && state?.kind === 'error' && <Link className="button secondary full" to="/resend-verification" state={{ email: typeof registrationEmail === 'string' ? registrationEmail : undefined }}>Request another link</Link>}
+    {mode === 'verify-email' && <ResendVerificationForm initialEmail={typeof registrationEmail === 'string' ? registrationEmail : ''} />}
+    {mode === 'verify-email' && <div className="auth-links">{!params.has('sent') && <Link to="/login">Go to sign in</Link>}<Link to="/forgot-password">Forgot password?</Link></div>}
     {mode === 'reset-password' && state?.kind === 'success' && <Button className="primary full" onClick={() => nav('/login')}>Sign in with new password</Button>}
     {mode === 'reset-password' && !token && <Link className="button secondary full" to="/forgot-password">Request reset link</Link>}
   </AuthShell>;
@@ -226,7 +244,7 @@ function ReviewPage() {
       {shown.length ? <div className="finding-list">{shown.map(f => <FindingCard key={f.id} finding={f} />)}</div> : <Empty icon={CheckCircle2} title={findings.length ? 'No findings match these filters' : 'No validated findings'} detail={findings.length ? 'Adjust the severity or category filters to see more.' : 'This result contains no findings that passed the evidence checks.'} />}</section>
   </>;
 }
-function FindingCard({ finding: f }: { finding: Finding }) { const [open, setOpen] = useState(true); return <article className={`finding-card severity-${f.severity.toLowerCase()}`}><button className="finding-toggle" onClick={() => setOpen(!open)} aria-expanded={open}><span className={`severity-mark ${f.severity.toLowerCase()}`}><CircleAlert size={16} /></span><span className="finding-heading"><span><StateBadge value={f.severity} /> <span className="category-label">{f.category}</span></span><b>{f.title}</b><small><FileCode2 size={14} /> {f.filePath} <span>line {f.startLine}{f.endLine !== f.startLine ? `–${f.endLine}` : ''}</span></small></span><ChevronDown className={open ? '' : 'closed'} size={18} /></button>{open && <div className="finding-body"><p>{f.description}</p>{f.evidence && <div className="evidence"><div className="evidence-label">EVIDENCE</div><pre><code>{f.evidence}</code></pre></div>}{f.suggestedChange && <div className="recommendation"><b>Recommendation</b><p>{f.suggestedChange}</p></div>}<div className="confidence">Confidence: {f.confidence == null ? 'not provided' : `${Math.round(f.confidence * 100)}%`}</div></div>}</article>; }
+function FindingCard({ finding: f }: { finding: Finding }) { const [open, setOpen] = useState(true); return <article className={`finding-card severity-${f.severity.toLowerCase()}`}><button className="finding-toggle" onClick={() => setOpen(!open)} aria-expanded={open}><span className={`severity-mark ${f.severity.toLowerCase()}`}><CircleAlert size={16} /></span><span className="finding-heading"><span><StateBadge value={f.severity} /> <span className="category-label">{f.category}</span></span><b>{f.title}</b><small><FileCode2 size={14} /> {f.filePath} <span>line {f.startLine}{f.endLine !== f.startLine ? `–${f.endLine}` : ''}</span></small></span><ChevronDown className={open ? '' : 'closed'} size={18} /></button>{open && <div className="finding-body"><p>{f.description}</p>{f.evidence && <div className="evidence"><div className="evidence-label">EVIDENCE</div><pre><code>{f.evidence}</code></pre></div>}{f.suggestedChange && <div className="recommendation"><b>Recommendation</b><p>{f.suggestedChange}</p></div>}<div className="confidence">{formatConfidence(f.confidence)}</div></div>}</article>; }
 
 function SettingsPage() { const { user } = useAuth(); return <><PageTitle eyebrow="PREFERENCES" title="Settings" detail="Your CodeSentinel account details." /><section className="panel settings-card"><div className="settings-avatar"><Settings /></div><div><div className="eyebrow">SIGNED-IN ACCOUNT</div><h2>{user?.name || user?.email}</h2><p>{user?.email}</p></div><StateBadge value="email verified" /></section><div className="notice info section-gap"><ShieldCheck size={17} /> Sessions use secure HttpOnly cookies. No password or session token is stored by this browser application.</div></>; }
 function NotFound() { return <div className="not-found"><div className="error-code">404</div><h1>Page not found</h1><p>The page may have moved or you may not have access to it.</p><Link className="button primary" to="/app">Back to overview <ArrowRight size={16} /></Link></div>; }

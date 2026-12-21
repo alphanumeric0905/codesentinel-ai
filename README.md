@@ -1,6 +1,6 @@
 # CodeSentinel AI
 
-CodeSentinel AI is an AI-powered GitHub code review platform. The backend provides email/password authentication, GitHub account and App installation linking, repository selection, and manual Gemini-powered pull request reviews. Local PostgreSQL and Redis services support the backend.
+CodeSentinel AI is an AI-powered GitHub code review platform. The backend provides email/password authentication, GitHub account and App installation linking, repository selection, and manual pull-request reviews using a configurable Groq/Ollama provider pair. Local PostgreSQL and Redis services support the backend.
 
 ## Repository layout
 
@@ -36,4 +36,4 @@ Use Node.js 26.15.1. The backend reads its own `apps/backend/.env`; copy `apps/b
 
 The frontend has a separate package and lockfile. Copy `apps/frontend/.env.example` to `apps/frontend/.env` if you need a non-default API base, then run `npm install` and `npm run dev` from `apps/frontend`. Open `http://localhost:3000`; Vite proxies `/api` to the backend at `http://127.0.0.1:3001`. The backend defaults for `CORS_ORIGIN` and `APP_BASE_URL` already match the frontend. GitHub callback and Setup URL configuration is documented in the backend README.
 
-Manual Gemini reviews use the official SDK and require an optional server-side API key. Reviews are started explicitly from a pull request; loading pages does not trigger a review. Findings are AI-generated analysis and require developer verification.
+Manual reviews use the configured AI provider and require a configured provider. The documented primary is Groq (`openai/gpt-oss-120b`) with Ollama (`qwen2.5-coder:7b-instruct`) as its optional backup; automatic fallback remains disabled unless explicitly enabled. Reviews are started explicitly from a pull request; loading pages does not trigger a review. Findings are AI-generated analysis and require developer verification.

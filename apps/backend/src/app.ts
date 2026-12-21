@@ -36,11 +36,12 @@ app.use(pinoHttp({
   },
 }));
 if (env.TRUST_PROXY) app.set('trust proxy', 1);
+// Liveness and readiness should be available independently of session storage.
+app.use('/api/v1', healthRouter);
 app.use(sessionMiddleware);
 app.use(express.json({ limit: '1mb' }));
-app.use(csrfProtection);
+app.use(csrfProtection());
 
-app.use('/api/v1', healthRouter);
 app.use('/api/v1/auth', createAuthRouter());
 app.use('/api/v1/github', createGitHubRouter());
 const githubReviewRouter = createGitHubReviewRouter();

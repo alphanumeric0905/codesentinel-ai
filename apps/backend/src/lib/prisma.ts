@@ -17,5 +17,9 @@ export const prisma = new PrismaClient({
 });
 
 prisma.$on('error', () => {
-  logger.error('Database client error');
+  logger.error({
+    operation: 'prisma_client_engine',
+    failureStage: 'unattributed_engine_event',
+    errorClass: 'PrismaEngineLogEvent',
+  }, 'Prisma emitted an engine error event');
 });

@@ -116,10 +116,80 @@ describe('frontend user journey', () => {
   it('logs in through the cookie session API', async () => {
     const mocked = fetchRouter({ authenticated: false }); mount('/login');
     fireEvent.change(screen.getByLabelText('Email address'), { target: { value: 'dev@example.test' } });
-    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'a-long-enough-password' } });
+    fireEvent.change(screen.getByLabelText(/Password/), { target: { value: 'a-long-enough-password' } });
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
     expect(await screen.findByRole('heading', { name: 'Selected repositories' })).toBeInTheDocument();
     expect(mocked.mock.calls.some(([url, init]) => String(url).endsWith('/auth/login') && init?.method === 'POST')).toBe(true);
+  });
+
+  it.each(['new', 'possibly existing'])('shows safe verification guidance after a %s registration response and preserves resend', async () => {
+    const mocked = fetchRouter({ authenticated: false, onRequest: (url, method) => {
+      if (url.endsWith('/auth/register') && method === 'POST') return response({ message: 'If the account is eligible, instructions will be sent.' }, 202);
+      if (url.endsWith('/auth/resend-verification') && method === 'POST') return response({ message: 'If the account is eligible, instructions will be sent.' }, 202);
+      return undefined;
+    } });
+    mount('/register');
+    fireEvent.change(screen.getByLabelText('Email address'), { target: { value: 'person@example.test' } });
+    fireEvent.change(screen.getByLabelText(/Password/), { target: { value: 'a-long-enough-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
+
+    expect(await screen.findByRole('heading', { name: 'Check your email' })).toBeInTheDocument();
+    expect(screen.getByText('If you just registered, check your inbox and spam folder for a verification link. If you may already have an account, try signing in or request a fresh verification link.')).toBeInTheDocument();
+    expect(screen.queryByText(/account already exists/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Forgot password?' })).toHaveAttribute('href', '/forgot-password');
+    expect(screen.getByLabelText('Email address')).toHaveValue('person@example.test');
+    fireEvent.click(screen.getByRole('button', { name: 'Resend verification email' }));
+    await waitFor(() => expect(mocked.mock.calls.some(([url, init]) => String(url).endsWith('/auth/resend-verification') && init?.method === 'POST')).toBe(true));
+    expect(await screen.findByText('If the account is eligible, instructions will be sent.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Try again in/ })).toBeDisabled();
+  });
+
+  it('shows registration failures without navigating to verification success guidance', async () => {
+    fetchRouter({ authenticated: false, onRequest: (url, method) => url.endsWith('/auth/register') && method === 'POST'
+      ? response({ error: { message: 'Authentication is temporarily unavailable. Please retry.', statusCode: 503 } }, 503)
+      : undefined });
+    mount('/register');
+    fireEvent.change(screen.getByLabelText('Email address'), { target: { value: 'person@example.test' } });
+    fireEvent.change(screen.getByLabelText(/Password/), { target: { value: 'a-long-enough-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
+
+    expect(await screen.findByText('Authentication is temporarily unavailable. Please retry.')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Create your account' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Check your email' })).not.toBeInTheDocument();
+    expect(screen.queryByText(/check your inbox and spam folder/i)).not.toBeInTheDocument();
+  });
+
+  it('offers a neutral resend path after login failure and pre-fills the submitted address', async () => {
+    fetchRouter({ authenticated: false, onRequest: (url, method) => url.endsWith('/auth/login') && method === 'POST'
+      ? response({ error: { message: 'Invalid email or password', statusCode: 401 } }, 401)
+      : undefined });
+    mount('/login');
+    fireEvent.change(screen.getByLabelText('Email address'), { target: { value: 'person@example.test' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'a-long-enough-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    fireEvent.click(await screen.findByRole('link', { name: 'request another link' }));
+    expect(await screen.findByRole('heading', { name: 'Resend verification' })).toBeInTheDocument();
+    expect(screen.getByLabelText('Email address')).toHaveValue('person@example.test');
+  });
+
+  it('shows a resend form for missing verification tokens', async () => {
+    fetchRouter({ authenticated: false });
+    mount('/verify-email');
+    expect(await screen.findByText(/If it expired, request another below/)).toBeInTheDocument();
+    expect(screen.getByLabelText('Email address')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Resend verification email' })).toBeEnabled();
+  });
+
+  it('shows a safe resend cooldown when the API rate limit is reached', async () => {
+    fetchRouter({ authenticated: false, onRequest: url => url.endsWith('/auth/resend-verification')
+      ? response({ error: { message: 'Too many requests', statusCode: 429 } }, 429)
+      : undefined });
+    mount('/verify-email');
+    fireEvent.change(screen.getByLabelText('Email address'), { target: { value: 'person@example.test' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Resend verification email' }));
+    expect(await screen.findByText('Please wait before requesting another verification email.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Try again in/ })).toBeDisabled();
   });
 
   it('supports reviewing repository selection with the existing installation APIs', async () => {
@@ -149,6 +219,16 @@ describe('frontend user journey', () => {
     expect(await screen.findByText('Check untrusted input')).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('Filter by severity'), { target: { value: 'low' } });
     expect(await screen.findByText('No findings match these filters')).toBeInTheDocument();
+  });
+
+  it('displays the persisted PR #2 source line without adding an offset', async () => {
+    const line20Review = { ...review, findings: [{ ...review.findings[0]!, startLine: 20, endLine: 20, evidence: 'h.innerText = `Welcome, ${player.profile.name.trim()}! Press any key to start`;' }] };
+    fetchRouter({ onRequest: (url) => url.endsWith(`/reviews/${review.id}`)
+      ? response({ review: line20Review, analysisDisclaimer: 'AI generated.' })
+      : undefined });
+    mount(`/app/reviews/${review.id}`);
+    expect(await screen.findByText(/line 20/)).toBeInTheDocument();
+    expect(screen.queryByText(/line 21/)).not.toBeInTheDocument();
   });
 
   it('loads owner-scoped historical reviews without a GitHub connection', async () => {

@@ -23,6 +23,7 @@ import { GitHubOAuthStateStore } from '../../src/modules/github-auth/oauth-state
 import { redis } from '../../src/lib/redis';
 import { createGitHubReviewRouter } from '../../src/modules/reviews/github-review.routes';
 import { GeminiProviderError, type ReviewGenerator } from '../../src/modules/reviews/gemini.service';
+import type { ReviewOutput } from '../../src/modules/reviews/review-contract';
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) throw new Error('GitHub integration tests require TEST_DATABASE_URL');
@@ -54,6 +55,7 @@ const installationConfiguration = {
 };
 
 interface InstallationScenario {
+  reviewPatch?: string;
   providerFailure?: 'unavailable' | 'suspended' | 'transient' | 'unauthorized';
   installationId?: string;
   repositoryId?: string;
@@ -231,7 +233,7 @@ function appFor(userId?: string, scenario: InstallationScenario = {}, reviewGene
       if (scenario.headChangesDuringReview && getPullRequestCalls > 1) return { ...reviewPr, headSha: 'c'.repeat(40) };
       return reviewPr;
     }),
-    listPullRequestFiles: vi.fn().mockResolvedValue([{ filename: 'src/input.ts', status: 'modified', additions: 1, deletions: 0, changes: 1, patch: '@@ -1,1 +1,2 @@\n const oldValue = true;\n+const valid = validate(input);' }]),
+    listPullRequestFiles: vi.fn().mockResolvedValue([{ filename: 'src/input.ts', status: 'modified', additions: 1, deletions: 0, changes: 1, patch: scenario.reviewPatch ?? '@@ -1,1 +1,2 @@\n const oldValue = true;\n+const valid = validate(input);' }]),
   };
   const reviewRouter = createGitHubReviewRouter({
     installations: githubInstallations,
@@ -240,7 +242,7 @@ function appFor(userId?: string, scenario: InstallationScenario = {}, reviewGene
       severity: 'medium', category: 'bug', title: 'Validation result is not used', description: 'The result should gate the operation.',
       recommendation: 'Return when validation fails.', filePath: 'src/input.ts', lineNumber: 2, evidence: 'const valid = validate(input);', confidence: 'medium',
     }] }) },
-    database: database!, redisClient: redis, rateLimit: 100, githubConfigured: true, geminiConfigured: true, model: 'test-model',
+    database: database!, redisClient: redis, rateLimit: 100, githubConfigured: true, aiConfigured: true, model: 'test-model',
   });
   app.use('/api/v1/github/repositories', reviewRouter);
   app.use('/api/v1/reviews', reviewRouter);
@@ -716,17 +718,35 @@ describe('M3.1 GitHub account-linking integration', () => {
     }, [{ id: '900000001', ownerLogin: 'acme', name: 'engine', fullName: 'acme/engine', isPrivate: true,
       htmlUrl: 'https://github.com/acme/engine', defaultBranch: 'main', archived: false }]);
     await githubInstallations.replaceSelection(user.id, '700000001', ['900000001']);
-    const { agent, csrfToken } = await authenticatedAgent(user.id);
+    const addedLines = [
+      '/**', ' * Restores an optional cached player profile.', ' * Older or partially saved entries may not contain profile or name data.', ' */',
+      'function restorePlayerGreeting() {', '    const storedPlayer = localStorage.getItem("simonPlayer");', '    if (!storedPlayer) return;', '',
+      '    let player;', '    try {', '        player = JSON.parse(storedPlayer);', '    } catch {', '        return;', '    }',
+      '    h.innerText = `Welcome, ${player.profile.name.trim()}! Press any key to start`;', '}', '', 'restorePlayerGreeting();',
+    ];
+    const pr2Patch = ['@@ -3,4 +3,22 @@', ' let gameSeq=[];', ' let userSeq=[];', ' let h=document.querySelector("h4");',
+      ...addedLines.map((line) => `+${line}`), ' let colors=["yellow","green","blue","red"];'].join('\n');
+    const reviewGenerator: ReviewGenerator = { generate: vi.fn(async (_input, _requestId, _deadlineMs, onProviderSelected): Promise<ReviewOutput> => {
+      onProviderSelected?.('ollama', 'qwen2.5-coder:7b-instruct');
+      return { summary: 'Profile data can be incomplete.', overallRisk: 'low', findings: [{ severity: 'medium', category: 'bug',
+        title: 'Nested profile access can throw', description: 'A missing profile or name can cause a TypeError.',
+        recommendation: 'Guard each optional property before trimming.', filePath: 'src/input.ts', lineNumber: 20,
+        evidence: '    h.innerText = `Welcome, ${player.profile.name.trim()}! Press any key to start`;', confidence: 'medium' }] };
+    }) };
+    const { agent, csrfToken } = await authenticatedAgent(user.id, { reviewPatch: pr2Patch }, reviewGenerator);
     const pullRequestResponse = await agent.get('/api/v1/github/repositories/900000001/pull-requests').expect(200);
     expect(pullRequestResponse.body.pullRequests).toEqual([expect.objectContaining({ number: 17, headSha: 'a'.repeat(40) })]);
     const response = await agent.post('/api/v1/github/repositories/900000001/pull-requests/17/reviews').set('X-CSRF-Token', csrfToken);
     expect(response.status, response.body.error?.message).toBe(201);
-    expect(response.body.review).toMatchObject({ status: 'COMPLETED', filesReviewed: 1, filesSkipped: 0, partialCoverage: false, geminiModel: 'test-model' });
-    expect(response.body.review.findings).toEqual([expect.objectContaining({ filePath: 'src/input.ts', startLine: 2, confidence: 'medium' })]);
+    expect(response.body.review).toMatchObject({ status: 'COMPLETED', filesReviewed: 1, filesSkipped: 0, partialCoverage: false, geminiModel: 'qwen2.5-coder:7b-instruct' });
+    expect(response.body.review.findings).toEqual([expect.objectContaining({ filePath: 'src/input.ts', startLine: 20, confidence: 'medium' })]);
     const serialized = JSON.stringify(response.body);
     expect(serialized).not.toContain('ghs-review-test-token');
     expect(serialized).not.toContain('const oldValue');
     expect(await database!.review.count({ where: { requestedByUserId: user.id } })).toBe(1);
+    expect(reviewGenerator.generate).toHaveBeenCalledTimes(1);
+    expect(await database!.review.findUnique({ where: { id: response.body.review.id }, include: { findings: true } }))
+      .toMatchObject({ geminiModel: 'qwen2.5-coder:7b-instruct', findings: [expect.objectContaining({ startLine: 20, endLine: 20 })] });
     const otherUser = await createUser();
     await agent.get(`/api/v1/reviews/${response.body.review.id}`).expect(200);
     const otherAgent = await authenticatedAgent(otherUser.id);

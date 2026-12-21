@@ -27,19 +27,21 @@ export class AuthService {
 
   async registerHashed(emailInput: string, passwordHash: string): Promise<{ email?: string; verificationToken?: string }> {
     const email = normalizeEmail(emailInput);
-    const token = randomBytes(32).toString('base64url');
     const now = new Date();
     try {
-      await this.db.$transaction(async (tx) => {
+      const token = await this.db.$transaction(async (tx) => {
         const user = await tx.user.create({ data: { email, passwordHash } });
+        // Create the raw token only after the unique email insert succeeds.
+        const verificationToken = randomBytes(32).toString('base64url');
         await tx.userAuthToken.create({
           data: {
             userId: user.id,
             purpose: UserAuthTokenPurpose.EMAIL_VERIFICATION,
-            tokenDigest: tokenDigest(token),
+            tokenDigest: tokenDigest(verificationToken),
             expiresAt: new Date(now.getTime() + 24 * 60 * 60 * 1000),
           },
         });
+        return verificationToken;
       });
       return { email, verificationToken: token };
     } catch (error) {

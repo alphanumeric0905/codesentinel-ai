@@ -50,14 +50,30 @@ export function addedLineText(patch: string): Map<number, string> {
     const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
     if (hunk) { newLine = Number(hunk[1]); inHunk = true; continue; }
     if (!inHunk) continue;
+    // validateUnifiedDiff treats empty split rows as separators (often the
+    // trailing row from a newline), not as source context. Only an explicit
+    // unified-diff context marker advances the new-file line number.
+    if (line === '') continue;
     if (line.startsWith('+')) { if (newLine > 0) lines.set(newLine, line.slice(1)); newLine += 1; continue; }
     if (line.startsWith('-') || line.startsWith('\\')) continue;
-    if (newLine > 0) newLine += 1;
+    if (line.startsWith(' ') && newLine > 0) newLine += 1;
   }
   return lines;
 }
 
 export function addedLineNumbers(patch: string): number[] { return [...addedLineText(patch).keys()]; }
+
+export interface NewFileHunkRange { newStart: number; newCount: number }
+
+/** Return only new-side hunk coordinates; never include patch/source text. */
+export function newFileHunkRanges(patch: string): NewFileHunkRange[] {
+  const ranges: NewFileHunkRange[] = [];
+  for (const line of patch.split(/\r?\n/)) {
+    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (hunk) ranges.push({ newStart: Number(hunk[1]), newCount: Number(hunk[2] ?? 1) });
+  }
+  return ranges;
+}
 
 export function validateUnifiedDiff(patch: string): boolean {
   let hunk: { oldExpected: number; newExpected: number; oldSeen: number; newSeen: number } | undefined;

@@ -22,12 +22,64 @@ describe('review finding evidence validation', () => {
 
   it('accepts literal evidence with normalized whitespace and maps aliases to original paths', () => {
     const list = files();
-    const accepted = validateReviewFindings([finding({ evidence: 'const   value =\n input;' }), finding({
+    const accepted = validateReviewFindings([finding({ evidence: 'const   value = input;   ' }), finding({
       filePath: 'file_001', lineNumber: 1, evidence: 'const key = [REDACTED_SECRET];', title: 'Secret safely redacted',
     })], list);
     expect(accepted.findings).toHaveLength(2);
     expect(accepted.findings[1]!.filePath).toBe('safe/[REDACTED_SECRET].ts');
     expect(accepted.invalidFindingsCount).toBe(0);
+  });
+
+  it('accepts exact added source-line evidence and strips one leading diff plus marker', () => {
+    const list = files();
+    const exact = validateReviewFindings([finding({ evidence: 'const value = input;' })], list);
+    const prefixed = validateReviewFindings([finding({ evidence: '+const value = input;' })], list);
+    expect(exact.findings[0]?.evidence).toBe('const value = input;');
+    expect(prefixed.findings[0]?.evidence).toBe('const value = input;');
+    expect(exact.rejectionCounts.evidenceMismatch).toBe(0);
+    expect(prefixed.rejectionCounts.evidenceMismatch).toBe(0);
+  });
+
+  it('accepts an exact added line within multiline context and retains only that line', () => {
+    const result = validateReviewFindings([finding({ evidence: ' unchanged\r\n+const value = input;  \r\n+const after = true;' })], files());
+    expect(result.findings).toHaveLength(1);
+    expect(result.findings[0]?.evidence).toBe('const value = input;');
+  });
+
+  it('rejects evidence with explanatory annotations appended to an otherwise correct source line', () => {
+    const result = validateReviewFindings([finding({ evidence: 'const value = input; // returns NaN for empty input' })], files());
+    expect(result.findings).toEqual([]);
+    expect(result.rejectionCounts.evidenceMismatch).toBe(1);
+  });
+
+  it('rejects evidence that matches only unchanged context', () => {
+    const prepared = prepareDiff([{ filename: 'src/lines.ts', status: 'modified', additions: 1, deletions: 0, changes: 1,
+      patch: '@@ -1 +1,2 @@\n const before = true;\n+const after = true;' }]).files;
+    const result = validateReviewFindings([finding({ filePath: 'src/lines.ts', lineNumber: 2, evidence: 'const before = true;' })], prepared);
+    expect(result.findings).toEqual([]);
+    expect(result.rejectionCounts.evidenceMismatch).toBe(1);
+  });
+
+  it('rejects evidence pointing to a deleted line and reports its non-added line number', () => {
+    const prepared = prepareDiff([{ filename: 'src/removed.ts', status: 'modified', additions: 0, deletions: 1, changes: 1,
+      patch: '@@ -4 +3,0 @@\n-const removed = true;' }]).files;
+    const result = validateReviewFindings([finding({ filePath: 'src/removed.ts', lineNumber: 4, evidence: 'const removed = true;' })], prepared);
+    expect(result.findings).toEqual([]);
+    expect(result.rejectionCounts.wrongLineNumber).toBe(1);
+  });
+
+  it('distinguishes wrong line numbers from evidence that matches no changed line', () => {
+    const prepared = files();
+    const wrongLine = validateReviewFindings([finding({ lineNumber: 1, evidence: 'const value = input;' })], prepared);
+    const wrongEvidence = validateReviewFindings([finding({ evidence: 'const madeUp = true;' })], prepared);
+    expect(wrongLine.rejectionCounts.wrongLineNumber).toBe(1);
+    expect(wrongEvidence.rejectionCounts.evidenceMismatch).toBe(1);
+  });
+
+  it('keeps production contract rejection reasons mutually exclusive by first failed check', () => {
+    const result = validateReviewFindings([finding({ lineNumber: 99, evidence: 'not in any changed source line' })], files());
+    expect(result.rejectionCounts).toEqual({ wrongLineNumber: 1, evidenceMismatch: 0, otherValidationFailure: 0 });
+    expect(result.items[0]?.rejectionReason).toBe('wrongLineNumber');
   });
 
   it('drops wrong files, unchanged lines, wrong numbers, empty and mismatched evidence', () => {

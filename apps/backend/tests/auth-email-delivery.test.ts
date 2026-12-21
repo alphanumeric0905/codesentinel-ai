@@ -2,6 +2,7 @@ import express from 'express';
 import request from 'supertest';
 import { describe, expect, it, vi } from 'vitest';
 import { UserAuthTokenPurpose } from '../src/generated/prisma/client';
+import { logger } from '../src/config/logger';
 import { errorHandler } from '../src/middleware/error-handler';
 import { createAuthRouter, type AuthRouterDependencies } from '../src/modules/auth/auth.routes';
 import { createAuthBackgroundScheduler, runAuthBackgroundTask, type AuthBackgroundTask } from '../src/modules/auth/background-task';
@@ -102,7 +103,11 @@ describe('asynchronous authentication account and email work', () => {
     })).post('/register').send({ email: 'new@example.test', password: 'correct horse battery' }).expect(202);
     expect(failureResponse.body).toEqual(duplicateResponse.body);
     await expect(runAuthBackgroundTask(failingTasks.tasks[0]!, log)).resolves.toBeUndefined();
-    expect(log.error).toHaveBeenCalledWith({ errorName: 'Error' }, 'Authentication background task failed');
+    expect(log.error).toHaveBeenCalledWith({
+      operation: 'registration',
+      failureStage: 'registration_persistence',
+      errorClass: 'Error',
+    }, 'Authentication background task failed');
     expect(JSON.stringify(log.error.mock.calls)).not.toContain('sensitive detail');
   });
 
@@ -191,6 +196,9 @@ describe('asynchronous authentication account and email work', () => {
     expect(unknownResponse.status).toBe(eligibleResponse.status);
     expect(unknownResponse.body).toEqual(eligibleResponse.body);
     await runAuthBackgroundTask(tasks.tasks[1]!, log);
+    const verifiedResponse = await request(app).post('/resend-verification').send({ email: 'verified@example.test' }).expect(202);
+    expect(verifiedResponse.body).toEqual(eligibleResponse.body);
+    await runAuthBackgroundTask(tasks.tasks[2]!, log);
     lookup.resolve({ email: 'pending@example.test', token: 'verification-token-12345678901234567890' });
     await smtpStarted.promise;
     expect(mail.sendVerification).toHaveBeenCalledOnce();
@@ -208,6 +216,7 @@ describe('asynchronous authentication account and email work', () => {
       rateLimit: () => (_request, response) => { response.status(429).json({ error: 'limited' }); },
     });
     await request(app).post('/register').send({ email: 'person@example.test', password: 'correct horse battery' }).expect(429);
+    await request(app).post('/resend-verification').send({ email: 'person@example.test' }).expect(429);
     expect(auth.hashPassword).not.toHaveBeenCalled();
     expect(scheduleTask).not.toHaveBeenCalled();
   });
@@ -239,8 +248,141 @@ describe('asynchronous authentication account and email work', () => {
 
     tokenStore.updateMany.mockRejectedValueOnce(new Error(`invalidation failure containing ${oldToken}`));
     await expect(scheduleAuthEmailDelivery(async () => { throw new Error('SMTP credentials rejected'); }, oldToken, UserAuthTokenPurpose.EMAIL_VERIFICATION, tokenStore, log)).resolves.toBeUndefined();
-    expect(log.error).toHaveBeenCalledWith({ errorName: 'Error' }, 'Authentication email token invalidation failed');
+    expect(log.error).toHaveBeenCalledWith({
+      operation: 'authentication',
+      failureStage: 'email_token_invalidation',
+      errorName: 'Error',
+      errorClass: 'Error',
+    }, 'Authentication email token invalidation failed');
     expect(JSON.stringify(log.error.mock.calls)).not.toContain(oldToken);
     expect(JSON.stringify(log.error.mock.calls)).not.toContain('SMTP credentials rejected');
+  });
+
+  it('logs sanitized nested SMTP connection and authentication diagnostics', async () => {
+    const smtpPassword = 'smtp-password-must-not-be-logged';
+    const recipient = 'private.recipient@example.test';
+    const verificationToken = 'verification-token-must-not-be-logged';
+    const connectionError = Object.assign(new Error(`connect failed for ${recipient}`), {
+      code: 'ECONNREFUSED',
+      syscall: 'connect',
+      address: '::1',
+      port: 1025,
+    });
+    const authenticationError = Object.assign(new Error(`authentication rejected for ${recipient} using ${smtpPassword}`), {
+      code: 'EAUTH',
+      command: `AUTH PLAIN ${smtpPassword}`,
+      responseCode: 535,
+      response: `535 credentials rejected: ${smtpPassword}`,
+    });
+    const aggregateError = Object.assign(
+      new AggregateError([connectionError, authenticationError], `delivery failed for ${recipient} ${verificationToken}`),
+      { code: 'ESOCKET', cause: Object.assign(new Error(smtpPassword), { code: 'EAI_AGAIN', syscall: 'getaddrinfo' }) },
+    );
+    const tokenStore = { updateMany: vi.fn().mockResolvedValue({ count: 1 }) };
+    const log = { warn: vi.fn(), error: vi.fn() };
+
+    await scheduleAuthEmailDelivery(
+      async () => { throw aggregateError; },
+      verificationToken,
+      UserAuthTokenPurpose.EMAIL_VERIFICATION,
+      tokenStore,
+      log,
+      { operation: 'registration' },
+    );
+
+    expect(log.warn).toHaveBeenCalledWith({
+      operation: 'registration',
+      failureStage: 'email_delivery',
+      errorName: 'AggregateError',
+      errorClass: 'AggregateError',
+      smtpError: {
+        errorName: 'AggregateError',
+        code: 'ESOCKET',
+        errors: [
+          { errorName: 'Error', code: 'ECONNREFUSED', syscall: 'connect', addressFamily: 'IPv6', port: 1025 },
+          { errorName: 'Error', code: 'EAUTH', command: 'AUTH', responseCode: 535 },
+        ],
+        cause: { errorName: 'Error', code: 'EAI_AGAIN', syscall: 'getaddrinfo' },
+      },
+    }, 'Authentication email delivery failed');
+    const loggedDiagnostics = JSON.stringify(log.warn.mock.calls);
+    expect(loggedDiagnostics).not.toContain(smtpPassword);
+    expect(loggedDiagnostics).not.toContain(recipient);
+    expect(loggedDiagnostics).not.toContain(verificationToken);
+    expect(loggedDiagnostics).not.toContain('credentials rejected');
+  });
+
+  it('classifies duplicate Prisma P2002 registration without creating another token or email', async () => {
+    const registrationTasks = captureTasks();
+    const auth = {
+      hashPassword: vi.fn().mockResolvedValue('hash-only-test-value'),
+      registerHashed: vi.fn().mockResolvedValue({}),
+    };
+    const mail = { sendVerification: vi.fn(), sendPasswordReset: vi.fn() };
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => undefined);
+    const app = createApp({
+      auth: auth as unknown as AuthRouterDependencies['auth'],
+      mail: mail as unknown as AuthRouterDependencies['mail'],
+      scheduleTask: registrationTasks.scheduleTask,
+    });
+    const email = 'duplicate-account@example.test';
+    const password = 'correct horse battery';
+
+    await request(app).post('/register').send({ email, password }).expect(202);
+    await runAuthBackgroundTask(registrationTasks.tasks[0]!, { error: vi.fn() });
+
+    expect(infoSpy).toHaveBeenCalledWith({
+      operation: 'registration',
+      failureStage: 'duplicate_account',
+      errorClass: 'PrismaClientKnownRequestError',
+      errorCode: 'P2002',
+    }, 'Duplicate registration ignored');
+    expect(auth.registerHashed).toHaveBeenCalledOnce();
+    expect(mail.sendVerification).not.toHaveBeenCalled();
+    const diagnostic = JSON.stringify(infoSpy.mock.calls);
+    expect(diagnostic).not.toContain(email);
+    expect(diagnostic).not.toContain(password);
+    expect(diagnostic).not.toContain('hash-only-test-value');
+  });
+
+  it('classifies a genuine registration transaction failure and nested safe codes without logging sensitive details', async () => {
+    const registrationTasks = captureTasks();
+    const email = 'transaction-private@example.test';
+    const password = 'transaction-password-that-must-not-log';
+    const token = 'transaction-token-that-must-not-log';
+    const failure = Object.assign(new Error(`Prisma failure with ${email} ${password} ${token}`), {
+      code: 'P2022',
+      meta: { column: email, query: password },
+      cause: Object.assign(new Error(`network cause contains ${token}`), { code: 'ECONNRESET' }),
+    });
+    const auth = {
+      hashPassword: vi.fn().mockResolvedValue('safe-test-hash'),
+      registerHashed: vi.fn().mockRejectedValue(failure),
+    };
+    const mail = { sendVerification: vi.fn(), sendPasswordReset: vi.fn() };
+    const log = { error: vi.fn() };
+    const app = createApp({
+      auth: auth as unknown as AuthRouterDependencies['auth'],
+      mail: mail as unknown as AuthRouterDependencies['mail'],
+      scheduleTask: registrationTasks.scheduleTask,
+    });
+
+    await request(app).post('/register').send({ email, password }).expect(202);
+    await runAuthBackgroundTask(registrationTasks.tasks[0]!, log);
+
+    expect(log.error).toHaveBeenCalledWith({
+      operation: 'registration',
+      failureStage: 'registration_persistence',
+      errorClass: 'Error',
+      errorCode: 'P2022',
+      causes: [{ errorClass: 'Error', errorCode: 'ECONNRESET' }],
+    }, 'Authentication background task failed');
+    expect(mail.sendVerification).not.toHaveBeenCalled();
+    const diagnostic = JSON.stringify(log.error.mock.calls);
+    expect(diagnostic).not.toContain(email);
+    expect(diagnostic).not.toContain(password);
+    expect(diagnostic).not.toContain(token);
+    expect(diagnostic).not.toContain('column');
+    expect(diagnostic).not.toContain('query');
   });
 });

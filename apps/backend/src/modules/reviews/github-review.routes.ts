@@ -12,8 +12,13 @@ import { githubInstallationService, GitHubInstallationNotFoundError, type GitHub
 import { lockVerifiedUserInstallation } from '../github-auth/installation-lock';
 import { GitHubAppClient, GitHubAppClientError } from '../github-auth/github-app.client';
 import { asyncHandler } from '../../utils/async-handler';
-import { isSafeRepositoryPath, prepareDiff, OversizedDiffError } from './pull-request-diff';
-import { GeminiProviderError, GeminiReviewService, GeminiUnavailableError, type ReviewGenerator, type ReviewOutput } from './gemini.service';
+import { prepareDiff, OversizedDiffError, newFileHunkRanges } from './pull-request-diff';
+import { GeminiProviderError, GeminiUnavailableError } from './gemini.service';
+import { AIReviewService } from './ai-review.service';
+import { ReviewProviderError, type ReviewGenerator } from './review-contract';
+import { validateReviewFindings } from './review-finding-validation';
+import { isRetryableGeminiStatus, measureReviewStage, reviewRequestTiming } from './review-diagnostics';
+export { validateReviewFindings } from './review-finding-validation';
 
 const querySchema = z.object({ state: z.enum(['open', 'closed', 'all']).default('open'), page: z.coerce.number().int().min(1).max(30).default(1), perPage: z.coerce.number().int().min(1).max(100).default(30) });
 const routeIdSchema = z.string().regex(/^[1-9]\d{0,18}$/).refine((value) => {
@@ -38,7 +43,7 @@ interface ReviewRouteDependencies {
   redisClient: typeof redis;
   rateLimit: number;
   githubConfigured: boolean;
-  geminiConfigured: boolean;
+  aiConfigured: boolean;
   model: string;
 }
 
@@ -85,35 +90,6 @@ export function repositoryFullNameFromPullRequestUrl(value: string | null | unde
   }
 }
 
-export function validateReviewFindings(generated: ReviewOutput['findings'], files: ReturnType<typeof prepareDiff>['files']) {
-  const byModelPath = new Map<string, (typeof files)[number]>();
-  const ambiguousModelPaths = new Set<string>();
-  for (const file of files) {
-    if (ambiguousModelPaths.has(file.modelPath)) continue;
-    if (byModelPath.has(file.modelPath)) {
-      byModelPath.delete(file.modelPath);
-      ambiguousModelPaths.add(file.modelPath);
-      continue;
-    }
-    byModelPath.set(file.modelPath, file);
-  }
-  const seen = new Set<string>();
-  const findings = generated.flatMap((finding) => {
-    if (ambiguousModelPaths.has(finding.filePath)) return [];
-    const file = byModelPath.get(finding.filePath);
-    if (!file || !isSafeRepositoryPath(file.path) || !file.addedLines.includes(finding.lineNumber)) return [];
-    const line = file.addedLineText.get(finding.lineNumber);
-    const normalize = (value: string) => value.replace(/\s+/g, ' ').trim();
-    const evidence = normalize(finding.evidence);
-    if (!line || !evidence || !normalize(line).includes(evidence)) return [];
-    const key = `${file.path}\u0000${finding.lineNumber}\u0000${finding.severity}\u0000${finding.title.toLowerCase()}`;
-    if (seen.has(key)) return [];
-    seen.add(key);
-    return [{ ...finding, filePath: file.displayPath }];
-  });
-  return { findings, invalidFindingsCount: generated.length - findings.length };
-}
-
 export function createGitHubReviewRouter(overrides: Partial<ReviewRouteDependencies> = {}): Router {
   const installationDependencies = {
     installations: githubInstallationService,
@@ -121,8 +97,9 @@ export function createGitHubReviewRouter(overrides: Partial<ReviewRouteDependenc
   };
   const dependencies: ReviewRouteDependencies = {
     ...installationDependencies,
-    generator: new GeminiReviewService(), requireUser: requireAuthenticatedUser, database: prisma, redisClient: redis, rateLimit: 5,
-    githubConfigured: Boolean(env.GITHUB_APP_ID && env.GITHUB_APP_PRIVATE_KEY), geminiConfigured: Boolean(env.GEMINI_API_KEY), model: env.GEMINI_MODEL,
+    generator: new AIReviewService(), requireUser: requireAuthenticatedUser, database: prisma, redisClient: redis, rateLimit: 5,
+    githubConfigured: Boolean(env.GITHUB_APP_ID && env.GITHUB_APP_PRIVATE_KEY), aiConfigured: true,
+    model: env.AI_PROVIDER === 'ollama' ? env.OLLAMA_MODEL : env.GROQ_MODEL,
     ...overrides,
   };
   const router = Router();
@@ -204,24 +181,29 @@ export function createGitHubReviewRouter(overrides: Partial<ReviewRouteDependenc
     } catch (error: unknown) { safeProviderError(error); }
   }));
 
-  router.post('/:repositoryId/pull-requests/:number/reviews', dependencies.requireUser, asyncHandler(async (request, response) => {
+  router.post('/:repositoryId/pull-requests/:number/reviews', reviewRequestTiming(), dependencies.requireUser, asyncHandler(async (request, response) => {
     const repositoryId = routeIdSchema.safeParse(request.params.repositoryId);
     const number = routeNumberSchema.safeParse(request.params.number);
     if (!repositoryId.success || !number.success) throw new HttpError(400, 'Pull request identifier is invalid');
-    if (!dependencies.geminiConfigured) throw new ServiceUnavailableError('AI review is not configured');
+    if (!dependencies.aiConfigured) throw new ServiceUnavailableError('AI review is not configured');
     const userId = request.principal!.userId;
     await chargeUser(userId);
     const { selected, token } = await selectedAndToken(userId, repositoryId.data);
     let pullRequest;
     let prepared;
     try {
-      const githubBudget = AbortSignal.timeout(60_000);
-      pullRequest = await dependencies.appClient.getPullRequest(token, selected.ownerLogin, selected.name, number.data, githubBudget);
-      validateProviderPr(pullRequest, selected, number.data);
-      if (pullRequest.state !== 'open') throw new HttpError(409, 'Only open pull requests can be reviewed');
-      const providerFiles = await dependencies.appClient.listPullRequestFiles(token, selected.ownerLogin, selected.name, number.data, pullRequest.changedFiles, githubBudget);
-      prepared = prepareDiff(providerFiles);
-      if (!prepared.files.length) throw new HttpError(422, 'Pull request has no reviewable text patches');
+      const result = await measureReviewStage('initial_github_pr_diff', request.id, async () => {
+        const githubBudget = AbortSignal.timeout(60_000);
+        const fetchedPullRequest = await dependencies.appClient.getPullRequest(token, selected.ownerLogin, selected.name, number.data, githubBudget);
+        validateProviderPr(fetchedPullRequest, selected, number.data);
+        if (fetchedPullRequest.state !== 'open') throw new HttpError(409, 'Only open pull requests can be reviewed');
+        const providerFiles = await dependencies.appClient.listPullRequestFiles(token, selected.ownerLogin, selected.name, number.data, fetchedPullRequest.changedFiles, githubBudget);
+        const preparedDiff = prepareDiff(providerFiles);
+        if (!preparedDiff.files.length) throw new HttpError(422, 'Pull request has no reviewable text patches');
+        return { pullRequest: fetchedPullRequest, prepared: preparedDiff };
+      });
+      pullRequest = result.pullRequest;
+      prepared = result.prepared;
     } catch (error: unknown) {
       if (error instanceof HttpError || error instanceof OversizedDiffError) {
         if (error instanceof OversizedDiffError) throw new HttpError(413, 'Pull request diff exceeds review limits');
@@ -232,7 +214,7 @@ export function createGitHubReviewRouter(overrides: Partial<ReviewRouteDependenc
     let review;
     const startedAt = new Date();
     const leaseExpiresAt = new Date(startedAt.getTime() + REVIEW_LEASE_MS);
-    try { review = await dependencies.database.$transaction(async (tx) => {
+    try { review = await measureReviewStage('review_persistence_start', request.id, () => dependencies.database.$transaction(async (tx) => {
       const associationLocked = await lockVerifiedUserInstallation(tx, userId, selected.installationId);
       if (!associationLocked) throw new GitHubInstallationNotFoundError();
       const selectedRepository = await tx.userRepository.findFirst({
@@ -253,21 +235,61 @@ export function createGitHubReviewRouter(overrides: Partial<ReviewRouteDependenc
         baseBranch: pullRequest.baseBranch, headBranch: pullRequest.headBranch, status: 'IN_PROGRESS',
         geminiModel: dependencies.model, filesSkipped: prepared.filesSkipped, startedAt, leaseExpiresAt,
       } });
-    }); } catch (error: unknown) {
+    })); } catch (error: unknown) {
       if (error instanceof GitHubInstallationNotFoundError) throw new HttpError(404, 'Selected repository is not available');
       if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'P2002') throw new HttpError(409, 'A review for this pull request head is already in progress');
       throw error;
     }
+    let generatedModel = dependencies.model;
     try {
-      const generated = await dependencies.generator.generate({ title: pullRequest.title, baseBranch: pullRequest.baseBranch, headBranch: pullRequest.headBranch, files: prepared.files });
-      const currentPullRequest = await dependencies.appClient.getPullRequest(token, selected.ownerLogin, selected.name, number.data, AbortSignal.timeout(60_000));
-      validateProviderPr(currentPullRequest, selected, number.data);
+      let remainingLineCoordinates = 512;
+      const inputLineCoordinateSummary = prepared.files.map((file, fileIndex) => {
+        const addedLineNumbers = file.addedLines.slice(0, remainingLineCoordinates);
+        remainingLineCoordinates -= addedLineNumbers.length;
+        return {
+          fileIndex,
+          newFileHunks: newFileHunkRanges(file.patch),
+          addedLineCount: file.addedLines.length,
+          addedLineNumbers,
+          addedLineNumbersTruncated: addedLineNumbers.length < file.addedLines.length,
+        };
+      });
+      logger.info({ stage: 'review_input_line_coordinates', requestId: request.id, headSha: pullRequest.headSha,
+        files: inputLineCoordinateSummary }, 'Review input line-coordinate metadata');
+      const generated = await dependencies.generator.generate(
+        { title: pullRequest.title, baseBranch: pullRequest.baseBranch, headBranch: pullRequest.headBranch, files: prepared.files },
+        request.id,
+        Math.max(0, leaseExpiresAt.getTime() - Date.now()),
+        (_provider, model) => { generatedModel = model; },
+      );
+      const currentPullRequest = await measureReviewStage('final_github_pr_head_verification', request.id, async () => {
+        const latest = await dependencies.appClient.getPullRequest(token, selected.ownerLogin, selected.name, number.data, AbortSignal.timeout(60_000));
+        validateProviderPr(latest, selected, number.data);
+        return latest;
+      });
       if (currentPullRequest.headSha !== pullRequest.headSha) throw new ReviewHeadChangedError();
       const validated = validateReviewFindings(generated.findings, prepared.files);
+      const findingLineCoordinateSummary = generated.findings.map((finding, findingIndex) => {
+        const fileIndex = prepared.files.findIndex((file) => file.modelPath === finding.filePath);
+        const file = fileIndex >= 0 ? prepared.files[fileIndex] : undefined;
+        const validation = validated.items[findingIndex];
+        return {
+          findingIndex,
+          ...(fileIndex >= 0 ? { fileIndex } : {}),
+          modelLineNumber: finding.lineNumber,
+          mapsToAddedLine: file?.addedLineText.has(finding.lineNumber) ?? false,
+          accepted: validation?.accepted ?? false,
+          ...(validation?.rejectionReason ? { rejectionReason: validation.rejectionReason } : {}),
+          evidenceMatchesReferencedLine: validation?.evidenceMatchesReferencedLine ?? false,
+          evidenceMatchesAnyAddedLine: validation?.evidenceMatchesAnyAddedLine ?? false,
+        };
+      });
+      logger.info({ stage: 'review_finding_line_coordinates', requestId: request.id, headSha: pullRequest.headSha,
+        findings: findingLineCoordinateSummary }, 'Review finding line-coordinate metadata');
       const findings = validated.findings;
       const invalidFindingsCount = validated.invalidFindingsCount;
       const partialCoverage = prepared.filesSkipped > 0 || prepared.redactionsCount > 0 || invalidFindingsCount > 0;
-      const result = await dependencies.database.$transaction(async (tx) => {
+      const result = await measureReviewStage('review_persistence_complete', request.id, () => dependencies.database.$transaction(async (tx) => {
         const associationLocked = await lockVerifiedUserInstallation(tx, userId, selected.installationId);
         if (!associationLocked) {
           const failedAt = new Date();
@@ -285,26 +307,43 @@ export function createGitHubReviewRouter(overrides: Partial<ReviewRouteDependenc
           startLine: finding.lineNumber, endLine: finding.lineNumber, suggestedChange: finding.recommendation,
           evidence: finding.evidence, confidence: finding.confidence,
         })) });
-        const completed = await tx.review.update({ where: { id: review.id }, data: { status: 'COMPLETED', summary: generated.summary,
+        const completed = await tx.review.update({ where: { id: review.id }, data: { status: 'COMPLETED', summary: generated.summary, geminiModel: generatedModel,
           overallRisk: generated.overallRisk.toUpperCase() as 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL', filesReviewed: prepared.files.length,
           filesSkipped: prepared.filesSkipped, redactionsCount: prepared.redactionsCount, invalidFindingsCount, partialCoverage,
           completedAt: new Date(), leaseExpiresAt: null, failureCode: null }, include: { findings: true } });
         return { kind: 'completed' as const, review: completed };
-      });
+      }));
       if (result.kind === 'ownership-lost') throw new ReviewOwnershipLostError();
       if (result.kind === 'lease-lost') throw new ReviewLeaseLostError();
+      logger.info({ stage: 'review_persisted_line_coordinates', requestId: request.id, headSha: pullRequest.headSha,
+        findings: result.review.findings.map((finding, findingIndex) => ({ findingIndex, startLine: finding.startLine, endLine: finding.endLine })) },
+      'Persisted review line-coordinate metadata');
       response.status(201).json({ review: serializeReview(result.review), analysisDisclaimer: 'AI-generated analysis; findings are not independently verified facts.' });
     } catch (error: unknown) {
       const geminiFailureCode = error instanceof GeminiProviderError ? ({
         timeout: 'AI_TIMEOUT', rate_limited: 'AI_RATE_LIMITED', unauthorized: 'AI_UNAUTHORIZED', invalid_response: 'AI_INVALID_RESPONSE', provider: 'AI_PROVIDER_FAILED',
+      } as const)[error.kind] : error instanceof ReviewProviderError ? ({
+        timeout: 'AI_TIMEOUT', rate_limited: 'AI_RATE_LIMITED', unauthorized: 'AI_UNAUTHORIZED', invalid_output: 'AI_INVALID_RESPONSE', unavailable: 'AI_PROVIDER_FAILED', request_failed: 'AI_PROVIDER_FAILED',
       } as const)[error.kind] : undefined;
       const failureCode = error instanceof ReviewHeadChangedError ? 'PR_HEAD_CHANGED' : error instanceof ReviewOwnershipLostError ? 'GITHUB_DISCONNECTED'
         : error instanceof ReviewLeaseLostError ? 'PROCESS_INTERRUPTED'
         : error instanceof GeminiUnavailableError ? 'AI_NOT_CONFIGURED' : geminiFailureCode ?? 'REVIEW_PERSISTENCE_FAILED';
-      try { await dependencies.database.review.updateMany({ where: { id: review.id, status: 'IN_PROGRESS' }, data: { status: 'FAILED', failureCode, completedAt: new Date(), leaseExpiresAt: null } }); }
+      try { await measureReviewStage('review_failure_persistence', request.id, () => dependencies.database.review.updateMany({ where: { id: review.id, status: 'IN_PROGRESS' }, data: { status: 'FAILED', failureCode, completedAt: new Date(), leaseExpiresAt: null } })); }
       catch { logger.error({ reviewId: review.id }, 'Failed to persist review failure state'); }
       if (error instanceof GeminiUnavailableError) throw new ServiceUnavailableError('AI review is not configured');
-      if (error instanceof GeminiProviderError) throw new ServiceUnavailableError('AI review could not be completed');
+      if (error instanceof ReviewProviderError) {
+        if (error.kind === 'unavailable' || error.kind === 'timeout') {
+          throw new ServiceUnavailableError('AI review providers are temporarily unavailable. Please try again.');
+        }
+        if (error.kind === 'rate_limited') throw new ServiceUnavailableError('AI review provider is rate limited. Please try again.');
+        throw new ServiceUnavailableError('AI review could not be completed');
+      }
+      if (error instanceof GeminiProviderError) {
+        if (isRetryableGeminiStatus(error.diagnostic?.httpStatus)) {
+          throw new ServiceUnavailableError('AI review is temporarily unavailable. Please try again.');
+        }
+        throw new ServiceUnavailableError('AI review could not be completed');
+      }
       if (error instanceof ReviewHeadChangedError) throw new HttpError(409, 'Pull request changed during review; retry against the latest head');
       if (error instanceof ReviewOwnershipLostError) throw new HttpError(409, 'GitHub access was disconnected during review');
       if (error instanceof ReviewLeaseLostError) throw new HttpError(409, 'Review lease expired before completion; retry the review');

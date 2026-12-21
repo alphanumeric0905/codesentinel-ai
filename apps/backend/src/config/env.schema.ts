@@ -50,6 +50,19 @@ const appBaseUrlSchema = z.url().refine((value) => {
     return false;
   }
 }, 'APP_BASE_URL must be an HTTP(S) frontend base URL without credentials, query, or fragment');
+const ollamaBaseUrlSchema = z.url().refine((value) => {
+  try {
+    const url = new URL(value);
+    return ['http:', 'https:'].includes(url.protocol)
+      && url.hostname.length > 0
+      && !url.username
+      && !url.password
+      && !url.search
+      && !url.hash;
+  } catch {
+    return false;
+  }
+}, 'OLLAMA_BASE_URL must be an HTTP(S) base URL without credentials, query, or fragment');
 const githubCallbackUrlSchema = z.preprocess(
   (value) => typeof value === 'string' && value.trim() === '' ? undefined : value,
   z.string().trim().url().refine((value) => {
@@ -121,11 +134,20 @@ const environmentSchema = z.object({
   SESSION_SECRET: z.string().min(32).default('development-only-session-secret-change-before-deploy'),
   TRUST_PROXY: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
   APP_BASE_URL: appBaseUrlSchema.default('http://localhost:3000'),
+  EMAIL_TRANSPORT: z.enum(['mailpit', 'smtp', 'brevo-api']).default('mailpit'),
   SMTP_HOST: z.string().trim().min(1).default('localhost'),
   SMTP_PORT: z.coerce.number().int().min(1).max(65_535).default(1025),
   SMTP_SECURE: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
+  SMTP_REQUIRE_TLS: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
   SMTP_USER: z.string().optional().default(''),
   SMTP_PASSWORD: z.string().optional().default(''),
+  SMTP_FROM_EMAIL: z.preprocess(
+    (value) => typeof value === 'string' && value.trim() === '' ? undefined : value,
+    z.email().optional(),
+  ),
+  SMTP_FROM_NAME: z.string().trim().min(1).max(120).default('CodeSentinel AI'),
+  BREVO_API_KEY: optionalGithubSetting,
+  BREVO_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(60_000).default(10_000),
   MAIL_FROM: z.string().trim().min(1).default('CodeSentinel <no-reply@example.test>'),
   GITHUB_APP_CLIENT_ID: optionalGithubSetting,
   GITHUB_APP_CLIENT_SECRET: optionalGithubSetting,
@@ -138,6 +160,16 @@ const environmentSchema = z.object({
   GITHUB_APP_PRIVATE_KEY: githubPrivateKeySchema,
   GITHUB_APP_INSTALL_SETUP_URL: githubEndpointUrl('/api/v1/github/installations/setup', 'GITHUB_APP_INSTALL_SETUP_URL'),
   GITHUB_APP_INSTALL_AUTH_CALLBACK_URL: githubEndpointUrl('/api/v1/github/installations/authorization/callback', 'GITHUB_APP_INSTALL_AUTH_CALLBACK_URL'),
+  AI_PROVIDER: z.enum(['ollama', 'groq']).default('groq'),
+  AI_FALLBACK_PROVIDER: z.enum(['ollama', 'groq']).default('ollama'),
+  AI_ALLOW_PROVIDER_FALLBACK: z.enum(['true', 'false']).optional().transform((value) => value === undefined ? undefined : value === 'true'),
+  AI_ALLOW_CLOUD_FALLBACK: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
+  OLLAMA_BASE_URL: ollamaBaseUrlSchema.default('http://127.0.0.1:11434'),
+  OLLAMA_MODEL: z.string().trim().min(1).max(120).default('qwen2.5-coder:7b-instruct'),
+  OLLAMA_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(900_000).default(120_000),
+  GROQ_API_KEY: z.preprocess((value) => typeof value === 'string' && value.trim() === '' ? undefined : value, z.string().trim().min(1).optional()),
+  GROQ_MODEL: z.string().trim().min(1).max(120).default('openai/gpt-oss-120b'),
+  GROQ_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(900_000).default(120_000),
   GEMINI_API_KEY: z.preprocess((value) => typeof value === 'string' && value.trim() === '' ? undefined : value, z.string().trim().min(1).optional()),
   GEMINI_MODEL: z.string().trim().min(1).max(120).default('gemini-3.8-flash'),
   GEMINI_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(60_000),
@@ -154,6 +186,30 @@ const environmentSchema = z.object({
   AUTH_RESET_PASSWORD_IP_LIMIT: z.coerce.number().int().min(1).max(1000).default(10),
   AUTH_RESET_PASSWORD_ACCOUNT_LIMIT: z.coerce.number().int().min(1).max(1000).default(5),
 }).superRefine((value, context) => {
+  if (value.EMAIL_TRANSPORT === 'smtp') {
+    if (!value.SMTP_USER.trim()) {
+      context.addIssue({ code: 'custom', path: ['SMTP_USER'], message: 'SMTP_USER is required when EMAIL_TRANSPORT=smtp' });
+    }
+    if (!value.SMTP_PASSWORD) {
+      context.addIssue({ code: 'custom', path: ['SMTP_PASSWORD'], message: 'SMTP_PASSWORD is required when EMAIL_TRANSPORT=smtp' });
+    }
+    if (!value.SMTP_FROM_EMAIL) {
+      context.addIssue({ code: 'custom', path: ['SMTP_FROM_EMAIL'], message: 'SMTP_FROM_EMAIL is required when EMAIL_TRANSPORT=smtp' });
+    }
+    if (!value.SMTP_SECURE && !value.SMTP_REQUIRE_TLS) {
+      context.addIssue({ code: 'custom', path: ['SMTP_REQUIRE_TLS'], message: 'SMTP_REQUIRE_TLS must be true when SMTP_SECURE=false' });
+    }
+  }
+  if (value.EMAIL_TRANSPORT === 'brevo-api' && !value.BREVO_API_KEY) {
+    context.addIssue({ code: 'custom', path: ['BREVO_API_KEY'], message: 'BREVO_API_KEY is required when EMAIL_TRANSPORT=brevo-api' });
+  }
+  if (value.EMAIL_TRANSPORT === 'brevo-api' && !value.SMTP_FROM_EMAIL) {
+    context.addIssue({ code: 'custom', path: ['SMTP_FROM_EMAIL'], message: 'SMTP_FROM_EMAIL is required when EMAIL_TRANSPORT=brevo-api' });
+  }
+  if ((value.AI_ALLOW_PROVIDER_FALLBACK ?? value.AI_ALLOW_CLOUD_FALLBACK)
+    && value.AI_PROVIDER === value.AI_FALLBACK_PROVIDER) {
+    context.addIssue({ code: 'custom', path: ['AI_FALLBACK_PROVIDER'], message: 'AI_FALLBACK_PROVIDER must differ from AI_PROVIDER when fallback is enabled' });
+  }
   if (value.NODE_ENV === 'production' && value.SESSION_SECRET === 'development-only-session-secret-change-before-deploy') {
     context.addIssue({ code: 'custom', path: ['SESSION_SECRET'], message: 'SESSION_SECRET must be configured in production' });
   }
