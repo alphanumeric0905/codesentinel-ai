@@ -3,6 +3,7 @@ import request from 'supertest';
 import { describe, expect, it, vi } from 'vitest';
 import type { PrismaClient } from '../src/generated/prisma/client';
 import { errorHandler, HttpError } from '../src/middleware/error-handler';
+import { logger } from '../src/config/logger';
 import { csrfProtection } from '../src/modules/auth/csrf';
 import { GitHubInstallationNotFoundError } from '../src/modules/github-auth/github-installation.service';
 import { createFixPilotRouter } from '../src/modules/reviews/fixpilot.routes';
@@ -59,10 +60,26 @@ describe('FixPilot exact-source patch validation', () => {
     expect(result?.patch).not.toContain('another/file');
   });
 
-  it('rejects changed, duplicated, partial-line, and wrong-evidence snippets', () => {
-    for (const originalSnippet of ['  return value.toString();', 'return value.trim();', '  return value.trim();\n}\n  return value.trim();']) {
+  it('reconstructs a valid full-line patch from a unique exact expression on the cited random-selection line', () => {
+    const randomSource = 'function choose(colors) {\n  return colors[Math.round(Math.random() * (colors.length - 1))];\n}\n';
+    const randomEvidence = '  return colors[Math.round(Math.random() * (colors.length - 1))];';
+    const result = createValidatedFixPatch(randomSource, 'src/game.js', 2, randomEvidence, {
+      safe: true,
+      explanation: 'Use floor with the array length so each valid index has equal probability.',
+      originalSnippet: 'Math.round(Math.random() * (colors.length - 1))',
+      replacementSnippet: 'Math.floor(Math.random() * colors.length)',
+    });
+    expect(result?.patch).toContain('-  return colors[Math.round(Math.random() * (colors.length - 1))];');
+    expect(result?.patch).toContain('+  return colors[Math.floor(Math.random() * colors.length)];');
+    expect(result?.updatedSource).toBe('function choose(colors) {\n  return colors[Math.floor(Math.random() * colors.length)];\n}\n');
+  });
+
+  it('rejects changed, duplicated, wrong-line, and wrong-evidence snippets', () => {
+    for (const originalSnippet of ['  return value.toString();', '  return value.trim();\n}\n  return value.trim();']) {
       expect(() => createValidatedFixPatch(source, 'src/handler.js', 2, evidence, { ...safeFix, originalSnippet })).toThrow();
     }
+    expect(() => createValidatedFixPatch(source, 'src/handler.js', 3, evidence, { ...safeFix, originalSnippet: 'return value.trim();' })).toThrow();
+    expect(() => createValidatedFixPatch(source, 'src/handler.js', 2, 'other();', { ...safeFix, originalSnippet: 'return value.trim();' })).toThrow();
   });
 
   it('does not produce a patch when the model says a safe fix is unavailable', () => {
@@ -138,7 +155,10 @@ describe('FixPilot authenticated endpoint', () => {
 
   it('rejects patch validation failure and shows a safe explanation when model lacks context', async () => {
     const invalid = setup({ output: { ...safeFix, originalSnippet: 'incorrect source' } });
+    const warn = vi.spyOn(logger, 'warn');
     await request(invalid.app).post(`/api/v1/reviews/${reviewId}/findings/${findingId}/fix-preview`).expect(422);
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ stage: 'fixpilot_patch_rejected', reason: 'invalid_snippet' }), 'Fix preview rejected by exact-source validation');
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('incorrect source');
     const unsafe = setup({ output: { safe: false, explanation: 'The cited evidence is insufficient.', originalSnippet: '', replacementSnippet: '' } });
     const result = await request(unsafe.app).post(`/api/v1/reviews/${reviewId}/findings/${findingId}/fix-preview`).expect(200);
     expect(result.body).toMatchObject({ safe: false, patch: null, explanation: 'The cited evidence is insufficient.' });
@@ -159,7 +179,9 @@ describe('FixPilot authenticated endpoint', () => {
 
   it('rate limits generation and rejects CSRF at the real middleware boundary', async () => {
     const limited = setup({ count: () => 6 });
-    await request(limited.app).post(`/api/v1/reviews/${reviewId}/findings/${findingId}/fix-preview`).expect(429);
+    const limitedResponse = await request(limited.app).post(`/api/v1/reviews/${reviewId}/findings/${findingId}/fix-preview`).expect(429);
+    expect(limitedResponse.headers['retry-after']).toBe('600');
+    expect(limitedResponse.body.error.message).toContain('Please wait 600 seconds');
     expect(limited.generator.generateFix).not.toHaveBeenCalled();
 
     const ctx = setup(); const app = express();

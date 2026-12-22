@@ -71,11 +71,16 @@ export function createFixPilotRouter(overrides: Partial<FixPilotDependencies> = 
     const userId = request.principal!.userId;
     const bucket = createHmac('sha256', env.SESSION_SECRET).update(userId).digest('hex');
     try {
-      const count = await dependencies.redisClient.eval(
-        "local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end; return n",
+      const result = await dependencies.redisClient.eval(
+        "local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end; return {n,redis.call('TTL',KEYS[1])}",
         1, `codesentinel:ratelimit:fixpilot:${bucket}`, rateWindowSeconds,
-      ) as number;
-      if (count > rateLimit) throw new HttpError(429, 'Fix preview rate limit exceeded');
+      ) as number | number[];
+      const count = Array.isArray(result) ? Number(result[0]) : Number(result);
+      const retryAfterSeconds = Array.isArray(result) ? Math.max(1, Number(result[1]) || rateWindowSeconds) : rateWindowSeconds;
+      if (count > rateLimit) {
+        response.setHeader('Retry-After', String(retryAfterSeconds));
+        throw new HttpError(429, `Fix preview rate limit exceeded. Please wait ${retryAfterSeconds} seconds before trying again.`);
+      }
     } catch (error: unknown) {
       if (error instanceof HttpError) throw error;
       throw new ServiceUnavailableError('Fix preview is temporarily unavailable');
@@ -170,7 +175,8 @@ export function createFixPilotRouter(overrides: Partial<FixPilotDependencies> = 
     try { validated = createValidatedFixPatch(source, finding.filePath, finding.startLine, finding.evidence, output); }
     catch (error: unknown) {
       if (!(error instanceof UnsafeFixPatchError)) throw error;
-      throw new HttpError(422, 'The proposed fix could not be validated against the reviewed source. No patch was returned.');
+      logger.warn({ stage: 'fixpilot_patch_rejected', reviewId: review.id, reason: error.reason }, 'Fix preview rejected by exact-source validation');
+      throw new HttpError(422, 'The AI suggestion did not match one unique source location on the cited line in the reviewed file. No patch was returned. You can retry or review the finding manually.');
     }
     if (await readCurrentHead() !== review.headSha) throw new HttpError(409, 'This review became stale because the pull request changed. Refresh or rerun the review.');
     const accessStillOwned = await dependencies.database.$transaction(async (tx) => {
