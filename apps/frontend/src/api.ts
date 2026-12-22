@@ -23,6 +23,9 @@ export type Review = {
   filesSkipped: number; redactionsCount: number; invalidFindingsCount: number; partialCoverage: boolean;
   failureCode: string | null; createdAt: string; completedAt: string | null; findings: Finding[];
 };
+export type FixPreview = {
+  safe: boolean; filePath: string; headSha: string; explanation: string; patch: string | null; disclaimer: string;
+};
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string) { super(message); this.name = 'ApiError'; }
@@ -87,6 +90,15 @@ export async function api<T>(path: string, options: { method?: string; body?: un
     throw new ApiError(response.status, message);
   }
   return payload as T;
+}
+
+export function requestFixPreview(reviewId: string, findingId: string): Promise<FixPreview> {
+  return api<FixPreview>(`/reviews/${encodeURIComponent(reviewId)}/findings/${encodeURIComponent(findingId)}/fix-preview`, { method: 'POST' });
+}
+
+export async function copyFixPatch(patch: string, clipboard: Pick<Clipboard, 'writeText'> | undefined = globalThis.navigator?.clipboard): Promise<void> {
+  if (!clipboard?.writeText) throw new Error('Clipboard access is unavailable. Select and copy the patch manually.');
+  await clipboard.writeText(patch);
 }
 
 function readableStatus(status: number) {

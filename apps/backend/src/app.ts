@@ -14,6 +14,7 @@ import { sessionMiddleware } from './modules/auth/session';
 import { csrfProtection } from './modules/auth/csrf';
 import { createGitHubRouter } from './modules/github-auth/github.routes';
 import { createGitHubReviewRouter } from './modules/reviews/github-review.routes';
+import { createFixPilotRouter } from './modules/reviews/fixpilot.routes';
 
 const healthRouter = createHealthRouter({
   database: async () => { await prisma.$queryRaw`SELECT 1`; },
@@ -47,5 +48,6 @@ app.use('/api/v1/github', createGitHubRouter());
 const githubReviewRouter = createGitHubReviewRouter();
 app.use('/api/v1/github/repositories', githubReviewRouter);
 app.use('/api/v1/reviews', githubReviewRouter);
+app.use('/api/v1/reviews', createFixPilotRouter());
 app.use(notFoundHandler);
 app.use(errorHandler);

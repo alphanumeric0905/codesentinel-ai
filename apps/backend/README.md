@@ -164,8 +164,9 @@ The Setup URL is distinct from both OAuth callback URLs. GitHub supports multipl
 Set **Request user authorization (OAuth) during installation** to disabled; enabling it prevents use of the separate Setup URL flow. Set **Redirect on update** to disabled. Request only these repository permissions:
 
 - **Metadata: Read-only** (required for repository metadata).
-- **Pull requests: Read-only** (for planned M4 review metadata).
-- All other permissions: **No access**. Do not grant Contents or write permissions.
+- **Pull requests: Read-only** (for pull request metadata and changed-file diffs).
+- **Contents: Read-only** (FixPilot retrieves the finding's source file at the reviewed commit to validate a one-file patch preview).
+- All other permissions: **No access**. Do not grant write permissions.
 
 Set the App slug and numeric App ID from the GitHub App page. Put its RSA private key in `GITHUB_APP_PRIVATE_KEY`. The App uses RS256 JWTs and mints short-lived installation tokens when needed; both stay in memory only. No offline access or refresh token is requested or stored. M3.2 has no token cache.
 

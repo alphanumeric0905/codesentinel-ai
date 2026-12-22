@@ -1,5 +1,6 @@
 import { StrictMode } from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthProvider } from '../src/auth';
@@ -229,6 +230,47 @@ describe('frontend user journey', () => {
     mount(`/app/reviews/${review.id}`);
     expect(await screen.findByText(/line 20/)).toBeInTheDocument();
     expect(screen.queryByText(/line 21/)).not.toBeInTheDocument();
+  });
+
+  it('generates and renders a safe FixPilot patch with explanation and copy action', async () => {
+    const patch = '--- a/src/handler.ts\n+++ b/src/handler.ts\n@@ -23,3 +23,3 @@\n context\n-oldValue.trim()\n+typeof oldValue === "string" ? oldValue.trim() : ""\n context';
+    const fetchMock = fetchRouter({ onRequest: (url, method) => url.endsWith(`/reviews/${review.id}/findings/finding-1/fix-preview`) && method === 'POST'
+      ? response({ safe: true, filePath: 'src/handler.ts', headSha: review.headSha, explanation: 'Check the value type before trimming it.', patch, disclaimer: 'AI-generated fix preview. Not applied, not pushed, and not tested.' })
+      : undefined });
+    const user = userEvent.setup(); mount(`/app/reviews/${review.id}`);
+    await user.click(await screen.findByRole('button', { name: 'Generate Fix' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Proposed fix' });
+    expect(within(dialog).getByText('Check the value type before trimming it.')).toBeInTheDocument();
+    expect(within(dialog).getByText('src/handler.ts')).toBeInTheDocument();
+    expect(within(dialog).getByText(/Reviewed commit/)).toHaveTextContent(review.headSha.slice(0, 12));
+    expect(within(dialog).getByText('-oldValue.trim()', { exact: false })).toBeInTheDocument();
+    expect(within(dialog).getByText('+typeof oldValue === "string" ? oldValue.trim() : ""', { exact: false })).toBeInTheDocument();
+    expect(within(dialog).getByText('AI-generated fix preview. Not applied, not pushed, and not tested.')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Copy Patch' })).toBeInTheDocument();
+    expect(fetchMock.mock.calls.some(([url, init]) => String(url).endsWith('/fix-preview') && init?.method === 'POST')).toBe(true);
+  });
+
+  it('shows the loading state and a stale-review error without showing a patch', async () => {
+    let finish!: (value: Response) => void;
+    fetchRouter({ onRequest: (url, method) => url.endsWith('/fix-preview') && method === 'POST' ? new Promise<Response>((resolve) => { finish = resolve; }) : undefined });
+    const user = userEvent.setup(); mount(`/app/reviews/${review.id}`);
+    const generate = await screen.findByRole('button', { name: 'Generate Fix' });
+    await user.click(generate);
+    expect(await screen.findByRole('button', { name: 'Generating fix…' })).toBeDisabled();
+    finish(response({ error: { message: 'This review is stale because the pull request changed. Refresh or rerun the review.', statusCode: 409 } }, 409));
+    expect(await screen.findByRole('alert')).toHaveTextContent('This review is stale');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('renders a no-patch explanation when context is insufficient', async () => {
+    fetchRouter({ onRequest: (url, method) => url.endsWith('/fix-preview') && method === 'POST'
+      ? response({ safe: false, filePath: 'src/handler.ts', headSha: review.headSha, explanation: 'The evidence does not identify a safe edit.', patch: null, disclaimer: 'AI-generated fix preview. Not applied, not pushed, and not tested.' })
+      : undefined });
+    const user = userEvent.setup(); mount(`/app/reviews/${review.id}`);
+    await user.click(await screen.findByRole('button', { name: 'Generate Fix' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Proposed fix' });
+    expect(within(dialog).getByText('The evidence does not identify a safe edit.')).toBeInTheDocument();
+    expect(within(dialog).queryByRole('button', { name: 'Copy Patch' })).not.toBeInTheDocument();
   });
 
   it('loads owner-scoped historical reviews without a GitHub connection', async () => {

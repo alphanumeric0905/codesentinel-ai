@@ -39,6 +39,7 @@ export interface GitHubPullRequest {
 export interface GitHubPullRequestFile {
   filename: string; status: string; additions: number; deletions: number; changes: number; patch?: string;
 }
+export interface GitHubFileAtCommit { content: string; size: number }
 
 const identifierSchema = z.union([
   z.number().int().positive().refine(Number.isSafeInteger).transform(String),
@@ -78,8 +79,9 @@ const pullRequestFilesPageSchema = z.array(z.object({
   filename: z.string().min(1).max(1024), status: z.enum(['added', 'removed', 'modified', 'renamed', 'copied', 'changed', 'unchanged']),
   additions: z.number().int().nonnegative(), deletions: z.number().int().nonnegative(), changes: z.number().int().nonnegative(), patch: z.string().optional(),
 }).passthrough());
+const repositoryContentSchema = z.object({ path: z.string().min(1).max(1024), type: z.literal('file'), encoding: z.literal('base64'), size: z.number().int().nonnegative(), content: z.string() }).passthrough();
 
-export type GitHubAppClientFailure = 'rate_limited' | 'timeout' | 'unauthorized' | 'unavailable' | 'suspended' | 'provider' | 'invalid_id' | 'diff_too_large';
+export type GitHubAppClientFailure = 'rate_limited' | 'timeout' | 'unauthorized' | 'unavailable' | 'suspended' | 'provider' | 'invalid_id' | 'diff_too_large' | 'file_too_large' | 'binary_file';
 
 export class GitHubAppClientError extends Error {
   constructor(readonly kind: GitHubAppClientFailure) {
@@ -266,6 +268,26 @@ export class GitHubAppClient {
     return { number: item.number, title: item.title, url: item.html_url, state: item.state, draft: item.draft,
       author: item.user.login, headSha: item.head.sha, headBranch: item.head.ref, baseSha: item.base.sha, baseBranch: item.base.ref,
       ...(item.changed_files === undefined ? {} : { changedFiles: item.changed_files }) };
+  }
+
+  async getFileAtCommit(installationToken: string, owner: string, repository: string, filePath: string, commitSha: string, overallSignal?: AbortSignal): Promise<GitHubFileAtCommit> {
+    if (!/^[0-9a-f]{40}$/i.test(commitSha) || !filePath || filePath.startsWith('/') || filePath.includes('\\')
+      || filePath.split('/').some((part) => !part || part === '.' || part === '..') || filePath.includes('\0')) {
+      throw new GitHubAppClientError('invalid_id');
+    }
+    const encodedPath = filePath.split('/').map(encodeURIComponent).join('/');
+    const response = await this.providerRequest(`${GITHUB_API}/repos/${this.repositoryPath(owner, repository)}/contents/${encodedPath}?ref=${encodeURIComponent(commitSha)}`, installationToken, overallSignal);
+    const parsed = repositoryContentSchema.safeParse(await this.readJson(response));
+    if (!parsed.success || parsed.data.path !== filePath) throw new GitHubAppClientError('provider');
+    if (parsed.data.size > 128 * 1024) throw new GitHubAppClientError('file_too_large');
+    const encoded = parsed.data.content.replace(/\s/g, '');
+    if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) throw new GitHubAppClientError('provider');
+    const bytes = Buffer.from(encoded, 'base64');
+    if (bytes.length > 128 * 1024 || bytes.length !== parsed.data.size) throw new GitHubAppClientError(bytes.length > 128 * 1024 ? 'file_too_large' : 'provider');
+    let content: string;
+    try { content = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { throw new GitHubAppClientError('binary_file'); }
+    if (content.includes('\0')) throw new GitHubAppClientError('binary_file');
+    return { content, size: bytes.length };
   }
 
   async listPullRequestFiles(installationToken: string, owner: string, repository: string, number: number, expectedFiles?: number, overallSignal?: AbortSignal): Promise<GitHubPullRequestFile[]> {
