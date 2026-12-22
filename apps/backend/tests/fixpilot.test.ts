@@ -8,7 +8,7 @@ import { csrfProtection } from '../src/modules/auth/csrf';
 import { GitHubInstallationNotFoundError } from '../src/modules/github-auth/github-installation.service';
 import { createFixPilotRouter } from '../src/modules/reviews/fixpilot.routes';
 import { createValidatedFixPatch } from '../src/modules/reviews/fixpilot.patch';
-import { parseFixOutput, type FixOutput } from '../src/modules/reviews/fixpilot.contract';
+import { fixSystemInstruction, parseFixOutput, type FixOutput } from '../src/modules/reviews/fixpilot.contract';
 import { GitHubAppClientError } from '../src/modules/github-auth/github-app.client';
 import { ReviewProviderError } from '../src/modules/reviews/review-contract';
 
@@ -72,6 +72,65 @@ describe('FixPilot exact-source patch validation', () => {
     expect(result?.patch).toContain('-  return colors[Math.round(Math.random() * (colors.length - 1))];');
     expect(result?.patch).toContain('+  return colors[Math.floor(Math.random() * colors.length)];');
     expect(result?.updatedSource).toBe('function choose(colors) {\n  return colors[Math.floor(Math.random() * colors.length)];\n}\n');
+  });
+
+  it('places an empty-collection guard before mutations, fixes the index boundary, and preserves unrelated logic', () => {
+    const functionSource = [
+      'function advanceRound(colors, userSeq, player) {',
+      '  userSeq.length = 0;',
+      '  player.level += 1;',
+      '  renderLevel(player.level);',
+      '  const index = Math.round(Math.random() * (colors.length - 1));',
+      '  const color = colors[index];',
+      '  playColor(color);',
+      '  saveProgress(player);',
+      '}',
+      '',
+    ].join('\n');
+    const originalSnippet = [
+      '  userSeq.length = 0;',
+      '  player.level += 1;',
+      '  renderLevel(player.level);',
+      '  const index = Math.round(Math.random() * (colors.length - 1));',
+    ].join('\n');
+    const replacementSnippet = [
+      '  if (colors.length === 0) return;',
+      '  userSeq.length = 0;',
+      '  player.level += 1;',
+      '  renderLevel(player.level);',
+      '  const index = Math.floor(Math.random() * colors.length);',
+    ].join('\n');
+    const result = createValidatedFixPatch(functionSource, 'src/game.js', 5,
+      '  const index = Math.round(Math.random() * (colors.length - 1));', {
+        safe: true,
+        explanation: 'Reject an empty collection before state changes and select a uniform valid index.',
+        originalSnippet,
+        replacementSnippet,
+      });
+
+    const updatedSource = result?.updatedSource ?? '';
+    expect(updatedSource.indexOf('if (colors.length === 0) return;'))
+      .toBeLessThan(updatedSource.indexOf('userSeq.length = 0;'));
+    expect(updatedSource.indexOf('if (colors.length === 0) return;'))
+      .toBeLessThan(updatedSource.indexOf('player.level += 1;'));
+    expect(result?.updatedSource).toContain('Math.floor(Math.random() * colors.length)');
+    expect(result?.updatedSource).not.toContain('Math.round(');
+    expect(result?.updatedSource).toContain('  const color = colors[index];\n  playColor(color);\n  saveProgress(player);\n');
+    expect(result?.patch.split('\n').filter((line) => line.startsWith('- ')).length).toBe(4);
+    const chooseIndex = (randomValue: number, length: number) => Math.floor(randomValue * length);
+    expect(chooseIndex(0, 4)).toBe(0);
+    expect(chooseIndex(0.999_999, 4)).toBe(3);
+  });
+
+  it('instructs generation to inspect full-function ordering and address every aspect, including incomplete fixes', () => {
+    expect(fixSystemInstruction).toContain('inspect the complete function containing the cited line');
+    expect(fixSystemInstruction).toContain('put its validation guard before state mutations and side effects');
+    expect(fixSystemInstruction).toContain('Fix all concrete parts of the selected finding');
+    expect(fixSystemInstruction).toContain('does not leave another described part of the same defect in place');
+    expect(fixSystemInstruction).toContain('smallest localized change that fully fixes the finding');
+    expect(fixSystemInstruction).toContain('Check inclusive and exclusive boundaries where relevant');
+    expect(fixSystemInstruction).toContain('Preserve unrelated behavior');
+    expect(fixSystemInstruction).toContain('Do not claim semantic correctness merely because a text patch can be applied');
   });
 
   it('rejects changed, duplicated, wrong-line, and wrong-evidence snippets', () => {
