@@ -1,5 +1,15 @@
 # CodeSentinel AI
 
+<p align="center">
+  <a href="https://codesentinel-ai-zkan.onrender.com">
+    <strong>🚀 Live Demo</strong>
+  </a>
+  &nbsp; | &nbsp;
+  <a href="https://github.com/alphanumeric0905/codesentinel-ai">
+    <strong>GitHub Repository</strong>
+  </a>
+</p>
+
 CodeSentinel AI is an AI-powered GitHub code review platform. The backend provides email/password authentication, GitHub account and App installation linking, repository selection, and manual pull-request reviews using a configurable Groq/Ollama provider pair. Local PostgreSQL and Redis services support the backend.
 
 ## Repository layout
